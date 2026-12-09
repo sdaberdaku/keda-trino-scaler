@@ -24,6 +24,9 @@ TRINO_IMAGE=trinodb/trino:$TRINO_VERSION
 
 # Safety: every kubectl and helm call below talks to this file and to nothing else.
 export KUBECONFIG=$BIN/e2e-kubeconfig
+# Nothing in the caller's environment may point helm at another cluster.
+unset HELM_KUBECONTEXT HELM_KUBEAPISERVER HELM_KUBETOKEN HELM_KUBEASUSER HELM_KUBEASGROUPS \
+  HELM_KUBECAFILE HELM_KUBEINSECURE_SKIP_TLS_VERIFY HELM_KUBETLS_SERVER_NAME HELM_NAMESPACE
 KIND=$BIN/kind
 
 T0=$SECONDS
@@ -221,6 +224,25 @@ FROM (SELECT coalesce(max(CAST(reserveddistributedbytes AS double) / nullif(tota
       FROM jmx.current."trino.execution.resourcegroups:name=global,type=internalresourcegroup") g'
 pass "case 1b: the five worker-scaling signals and their folded form each return one number as keda"
 
+# ---------------------------------------------------------------- case 1c: network policy
+
+log "case 1c: network policy"
+# The workload namespace is created here; case 2 applies workload.yaml over it.
+kubectl create namespace workload --dry-run=client -o yaml | kubectl apply -f -
+# probe HOST PORT: from a short-lived pod in the workload namespace, open a TCP connection within 5s.
+probe() {
+  kubectl -n workload run "probe-$RANDOM" --rm -i --quiet --restart=Never --image="$TRINO_IMAGE" \
+    --command -- bash -c "timeout 5 bash -c 'exec 3<>/dev/tcp/$1/$2'"
+}
+# The same probe must reach a port with no policy, or a failure below would prove nothing.
+probe trino.trino.svc.cluster.local 8080 || fail "the probe cannot reach the Trino coordinator, so it proves nothing"
+log "ok: the probe reaches trino.trino.svc.cluster.local:8080"
+rc=0
+probe keda-trino-scaler.trino.svc.cluster.local 9090 || rc=$?
+[ $rc -ne 0 ] || fail "a pod in the workload namespace reached the scaler: the network policy is not enforced"
+log "ok: the probe to keda-trino-scaler.trino.svc.cluster.local:9090 failed (exit $rc)"
+pass "case 1c: only KEDA's namespace reaches the scaler (a pod in the workload namespace is refused)"
+
 # ---------------------------------------------------------------- case 2: row count, activation path
 
 log "case 2: row count 0 -> 2 -> 0"
@@ -244,8 +266,8 @@ pass "case 2: row count activates the workload 0 -> 2 -> 0"
 log "case 3: Trino workers 1 -> 3 -> 1"
 [ "$(replicas trino trino-worker)" = 1 ] || fail "expected 1 worker before the load"
 kubectl -n trino delete job load --ignore-not-found
-# Six queries that run until query_max_execution_time stops them (they end with an error by design,
-# so the Job's own status is not judged).
+# Six queries that run until query_max_execution_time stops them. They end with an error by design,
+# so each pod swallows the exit status and the Job completes once all six have ended.
 kubectl apply -f - <<YAML
 apiVersion: batch/v1
 kind: Job
@@ -264,20 +286,24 @@ spec:
       containers:
         - name: trino
           image: $TRINO_IMAGE
-          command: [trino, --server, "http://trino:8080", --user, admin,
-                    --session, query_max_execution_time=4m, --session, task_concurrency=1,
-                    --execute, "SELECT count(*) FROM tpch.sf10000.lineitem"]
+          command:
+            - sh
+            - -c
+            - >-
+              trino --server http://trino:8080 --user admin
+              --session query_max_execution_time=4m --session task_concurrency=1
+              --execute 'SELECT count(*) FROM tpch.sf10000.lineitem' || true
           resources:
             requests: {cpu: 20m, memory: 128Mi}
 YAML
 wait_trino_workers 3 240
-load_done() { # all six load pods have finished
-  [ "$(kubectl -n trino get pods -l app=load -o jsonpath='{range .items[*]}{.status.phase}{"\n"}{end}' | grep -cE '^(Succeeded|Failed)$')" = 6 ]
+load_done() { # the Job has completed: all six load pods have exited
+  [ "$(kubectl -n trino get job load -o jsonpath="{.status.conditions[?(@.type=='Complete')].status}")" = True ]
 }
 deadline=$((SECONDS + 360))
 until load_done; do
   [ "$(replicas trino trino-worker)" != 0 ] || fail "trino-worker is at 0 replicas"
-  [ $SECONDS -lt $deadline ] || fail "the load queries did not end"
+  [ $SECONDS -lt $deadline ] || fail "timed out after 360s waiting for the load Job to complete"
   sleep 2
 done
 log "ok: the load queries ended"
@@ -290,6 +316,6 @@ log "case 4: disallowed host"
 kubectl apply -f "$E2E/rejected.yaml"
 wait_for "ScaledObject workload/rejected not Ready" 90 'test "$(condition workload rejected Ready)" = False'
 wait_for "scaler log names not-allowed.example.com" 60 \
-  'kubectl -n trino logs deploy/keda-trino-scaler | grep "trigger rejected" | grep -q not-allowed.example.com'
+  'kubectl -n trino logs deploy/keda-trino-scaler | grep -q "trigger rejected.*not-allowed.example.com"'
 log "scaler: $(kubectl -n trino logs deploy/keda-trino-scaler | grep -m1 'trigger rejected')"
 pass "case 4: a host outside the allowlist is rejected"
