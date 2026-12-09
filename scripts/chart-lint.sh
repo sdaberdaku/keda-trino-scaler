@@ -6,6 +6,8 @@ REQ="--set trino.existingSecret=trino-creds --set trino.allowedHosts={trino.exam
 
 fail() { echo "chart-lint FAILED: $*" >&2; exit 1; }
 
+python3 -c 'import yaml' 2>/dev/null || fail "python3 with PyYAML is required"
+
 helm lint $CHART $REQ
 
 # Each required value missing must fail the render and be named in the error.

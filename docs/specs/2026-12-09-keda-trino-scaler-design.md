@@ -142,8 +142,10 @@ triggering more queries between polls.
 - Chart `oci://ghcr.io/sdaberdaku/charts/keda-trino-scaler`: Deployment, Service, ServiceAccount and an
   optional NetworkPolicy that admits the gRPC port only from KEDA's namespace. Values: image,
   `trino.existingSecret` (keys `username`, optional `password`), `trino.allowedHosts`,
-  `networkPolicy.enabled`, `networkPolicy.kedaNamespace`, resources and scheduling. Restricted pod
-  security settings by default.
+  `networkPolicy.enabled`, `networkPolicy.kedaNamespace`, `replicaCount`, resources and scheduling.
+  Restricted pod security settings by default. With more than one replica the chart adds a
+  PodDisruptionBudget (one pod may be unavailable). `topologySpreadConstraints` defaults to spreading
+  across nodes (required) and zones (preferred), is rendered with `tpl`, and `[]` disables it.
 
 ## Testing
 

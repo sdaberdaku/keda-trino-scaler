@@ -379,7 +379,7 @@ make chart-lint  # helm lint, required values and rendered content
 make e2e         # builds the image and runs the integration test
 ```
 
-`make test` and `make build` use a local Go toolchain if there is one and a Go container otherwise.
+`make test` and `make build` use a local Go toolchain if there is one and a Go container otherwise. `make chart-lint` needs helm and python3 with PyYAML.
 
 `make e2e` runs on Linux and needs Docker, kubectl, helm and curl. It downloads a Linux `kind` binary into `.bin/` and writes its own kubeconfig, `.bin/e2e-kubeconfig`, so it never touches your current kubeconfig. It creates a kind cluster, installs KEDA, the scaler and a Trino cluster, and checks that:
 
