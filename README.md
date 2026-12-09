@@ -1,0 +1,349 @@
+# keda-trino-scaler
+
+A KEDA external scaler that runs a SQL query against a Trino coordinator and returns the single number in the result.
+
+KEDA has built-in scalers for several SQL databases but none for Trino. With Trino's JMX connector the coordinator's own metrics are a table, so this scaler can drive Trino's autoscaling from the coordinator directly, without an exporter, a scrape and a time-series store in between. It also scales any other workload on any Trino query, for example the number of rows waiting in a table.
+
+Requirements:
+
+- KEDA 2.20 or later.
+- A Trino coordinator that the scaler can reach.
+- A Trino user. The scaler authenticates with username and password over HTTPS, or with the username alone over plain HTTP inside a trusted network.
+
+Tested with Trino 484 and KEDA 2.20.2 on Kubernetes 1.35.
+
+## Install
+
+The chart is published as an OCI artifact. The scaler holds the Trino credentials itself, because KEDA does not forward `TriggerAuthentication` to external scalers: only the trigger `metadata` reaches the scaler. One scaler deployment serves one set of credentials, so run one deployment per Trino cluster or per credential set.
+
+Create a Secret with the key `username` and, optionally, `password`:
+
+```sh
+kubectl -n trino create secret generic keda-trino-scaler-trino \
+  --from-literal=username=keda \
+  --from-literal=password='<password>'
+```
+
+Install the chart and list the Trino hostnames the scaler may query:
+
+```sh
+helm install keda-trino-scaler oci://ghcr.io/sdaberdaku/charts/keda-trino-scaler \
+  --namespace trino \
+  --set trino.existingSecret=keda-trino-scaler-trino \
+  --set 'trino.allowedHosts={trino.example.com}'
+```
+
+The allowlist exists so that someone who can create a ScaledObject cannot point the scaler at a host of their choice and collect the password. A trigger whose `serverAddress` host is not listed is rejected, and the scaler logs the rejection with the name and namespace of the ScaledObject.
+
+A trigger reaches the scaler at `scalerAddress`. With the release name above, the Service is `keda-trino-scaler` and the address is `keda-trino-scaler.trino.svc.cluster.local:9090`. If the release name does not contain `keda-trino-scaler`, the Service is named `<release>-keda-trino-scaler`.
+
+Chart values:
+
+| Value | Default | Meaning |
+|---|---|---|
+| `trino.existingSecret` | none, required | Name of the Secret with `username` and optional `password` |
+| `trino.allowedHosts` | none, required | Hostnames the scaler may query |
+| `image.repository`, `image.tag`, `image.pullPolicy` | `ghcr.io/sdaberdaku/keda-trino-scaler`, chart `appVersion`, `IfNotPresent` | Container image |
+| `imagePullSecrets` | `[]` | Pull secrets |
+| `service.port` | `9090` | gRPC port of the Service |
+| `resources`, `nodeSelector`, `tolerations`, `affinity` | empty | Scheduling and sizing |
+| `podAnnotations`, `podLabels`, `nameOverride`, `fullnameOverride` | empty | Metadata |
+
+The container reads these environment variables, which the chart sets from the values above:
+
+| Env | Required | Meaning |
+|---|---|---|
+| `TRINO_USERNAME` | yes | Trino user for every query |
+| `TRINO_PASSWORD` | no | Sent only over HTTPS. With a password set, an `http://` `serverAddress` is rejected |
+| `TRINO_ALLOWED_HOSTS` | yes | Comma-separated hostnames. Any other `serverAddress` host is rejected |
+| `LISTEN_ADDRESS` | no | Default `:9090` |
+
+## A first ScaledObject
+
+This ScaledObject scales a Deployment on the number of rows in a table: one replica per row, up to 2, and zero when the table is empty. Scaling to zero works here because the workload is not Trino itself.
+
+```yaml
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: worker
+  namespace: workload
+spec:
+  scaleTargetRef:
+    name: worker
+  pollingInterval: 5
+  cooldownPeriod: 10
+  minReplicaCount: 0
+  maxReplicaCount: 2
+  triggers:
+    - type: external
+      metricType: AverageValue
+      useCachedMetrics: true
+      metadata:
+        scalerAddress: keda-trino-scaler.trino.svc.cluster.local:9090
+        serverAddress: http://trino.trino.svc.cluster.local:8080
+        query: SELECT count(*) FROM memory.default.jobs
+        targetQueryValue: "1"
+```
+
+Here `serverAddress` is plain HTTP, so the scaler must run without a password and `trino.trino.svc.cluster.local` must be in `trino.allowedHosts`. With a password, use an `https://` address.
+
+## Trigger reference
+
+All keys go under the trigger's `metadata`. Unknown keys are ignored.
+
+| Key | Required | Default | Meaning |
+|---|---|---|---|
+| `scalerAddress` | yes | | `host:port` of the scaler's gRPC port, read by KEDA |
+| `serverAddress` | yes | | `http(s)://host[:port]` of the coordinator, with no path, query or user info |
+| `query` | yes | | SQL that returns one row with one numeric column |
+| `targetQueryValue` | yes | | Target for the HPA, a number greater than 0 |
+| `activationTargetQueryValue` | no | `0` | The trigger is active when the value is above this |
+| `catalog`, `schema` | no | | Session catalog and schema |
+| `queryTimeout` | no | `30s` | Go duration. The query is cancelled on the server when it expires |
+
+The scaler exposes one metric, named `trino`.
+
+Result rules:
+
+- One row and one numeric column (bigint, double, decimal and the like). With several rows the first is used.
+- NULL, no rows, more than one column, a non-numeric type, NaN or infinity, a timeout and a Trino error are errors. The scaler never reports 0 for them. KEDA's `fallback` decides what happens.
+- A result is reused for 2 seconds, so the two calls KEDA makes per poll cost one Trino query. Errors are not cached.
+
+Set `useCachedMetrics: true`. The HPA then reads KEDA's cached value and does not cause more queries between polls.
+
+## Scaling Trino workers from its own metrics
+
+### Trino-side setup
+
+The integration test (`make e2e`) runs exactly this setup. It is shown here as plain Trino files.
+
+A `jmx` catalog, `etc/catalog/jmx.properties`:
+
+```properties
+connector.name=jmx
+```
+
+A dedicated user, here `keda`, and file-based access control. `etc/access-control.properties`:
+
+```properties
+access-control.name=file
+security.config-file=etc/rules.json
+```
+
+`etc/rules.json`:
+
+```json
+{
+  "catalogs": [
+    {"user": "admin", "allow": "all"},
+    {"user": "keda", "catalog": "jmx", "allow": "read-only"},
+    {"user": "keda", "allow": "none"}
+  ],
+  "tables": [
+    {"user": "admin", "privileges": ["SELECT", "INSERT", "DELETE", "UPDATE", "OWNERSHIP"]},
+    {"user": "keda", "catalog": "jmx", "schema": "current",
+     "table": "(trino\\.execution\\.resourcegroups:name=global,type=internalresourcegroup|trino\\.memory:name=general,type=clustermemorypool|trino\\.execution:name=clustersizemonitor|trino\\.node:name=coordinatornodemanager)",
+     "privileges": ["SELECT"]},
+    {"user": "keda", "privileges": []}
+  ]
+}
+```
+
+Rules are first-match, and each regex must match the whole value. The `keda` table rule names the four MBean tables exactly. The JMX catalog also exposes JVM arguments and system properties, for example `java.lang:type=Runtime`, and a wildcard table name would reach them. The last rule gives `keda` no privileges on anything else. The `admin` rules stand in for your other users: when you add a rule section to an existing rules file, add a catch-all for everyone else, or they lose access.
+
+Two root resource groups. `etc/resource-groups.properties`:
+
+```properties
+resource-groups.configuration-manager=file
+resource-groups.config-file=etc/resource-groups.json
+```
+
+`etc/resource-groups.json`:
+
+```json
+{
+  "rootGroups": [
+    {"name": "global", "softMemoryLimit": "100%", "hardConcurrencyLimit": 100, "maxQueued": 100, "jmxExport": true},
+    {"name": "keda", "softMemoryLimit": "100%", "hardConcurrencyLimit": 10, "maxQueued": 10}
+  ],
+  "selectors": [
+    {"user": "keda", "group": "keda"},
+    {"group": "global"}
+  ]
+}
+```
+
+Selectors are first-match too, so the `keda` selector comes first. `global` is the group that user queries land in, and `jmxExport` publishes its counters to JMX. The `keda` group is separate, so the scaler's polls are admitted when `global` is full and are not counted in `global`'s running queries.
+
+### The signals
+
+Five queries cover the usual reasons to add workers. The numbers in them (one worker per 10 queries, a pressure threshold of 0.8) are illustrative. Pick your own.
+
+| Signal | Query result |
+|---|---|
+| Memory pressure | Share of the cluster memory pool that is reserved, 0 to 1 |
+| Required workers | The highest worker count a waiting query asked for, 0 when none wait |
+| Blocked nodes | Current workers plus one per worker whose memory pool is full, 0 when none is |
+| Running queries | One worker per 10 queries admitted in `global` |
+| Queued queries | One worker per 10 queries queued in `global` |
+
+Memory pressure is a ratio, so its trigger uses `metricType: Value` with a target of `"0.8"`: the HPA scales the current replica count by the ratio of the value to the target. The other four are worker counts, so they use `AverageValue` with a target of `"1"`: one replica per unit.
+
+### As separate triggers
+
+One trigger per signal. The HPA computes a replica count for each and takes the highest.
+
+```yaml
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: trino-worker
+  namespace: trino
+spec:
+  scaleTargetRef:
+    name: trino-worker
+  pollingInterval: 10
+  minReplicaCount: 1
+  maxReplicaCount: 20
+  triggers:
+    - type: external
+      metricType: Value
+      useCachedMetrics: true
+      metadata:
+        scalerAddress: keda-trino-scaler.trino.svc.cluster.local:9090
+        serverAddress: https://trino.example.com
+        targetQueryValue: "0.8"
+        query: |-
+          SELECT coalesce(max(CAST(reserveddistributedbytes AS double) / nullif(totaldistributedbytes, 0)), 0)
+          FROM jmx.current."trino.memory:name=general,type=clustermemorypool"
+    - type: external
+      metricType: AverageValue
+      useCachedMetrics: true
+      metadata:
+        scalerAddress: keda-trino-scaler.trino.svc.cluster.local:9090
+        serverAddress: https://trino.example.com
+        targetQueryValue: "1"
+        query: |-
+          SELECT max(requiredworkers)
+          FROM jmx.current."trino.execution:name=clustersizemonitor"
+    - type: external
+      metricType: AverageValue
+      useCachedMetrics: true
+      metadata:
+        scalerAddress: keda-trino-scaler.trino.svc.cluster.local:9090
+        serverAddress: https://trino.example.com
+        targetQueryValue: "1"
+        query: |-
+          SELECT if(m.blocked > 0, n.workers + m.blocked, 0)
+          FROM (SELECT max(blockednodes) AS blocked FROM jmx.current."trino.memory:name=general,type=clustermemorypool") m,
+               (SELECT max(activeworkercount) AS workers FROM jmx.current."trino.node:name=coordinatornodemanager") n
+    - type: external
+      metricType: AverageValue
+      useCachedMetrics: true
+      metadata:
+        scalerAddress: keda-trino-scaler.trino.svc.cluster.local:9090
+        serverAddress: https://trino.example.com
+        targetQueryValue: "1"
+        query: |-
+          SELECT ceil(max(runningqueries) / 10e0)
+          FROM jmx.current."trino.execution.resourcegroups:name=global,type=internalresourcegroup"
+    - type: external
+      metricType: AverageValue
+      useCachedMetrics: true
+      metadata:
+        scalerAddress: keda-trino-scaler.trino.svc.cluster.local:9090
+        serverAddress: https://trino.example.com
+        targetQueryValue: "1"
+        query: |-
+          SELECT ceil(max(queuedqueries) / 10e0)
+          FROM jmx.current."trino.execution.resourcegroups:name=global,type=internalresourcegroup"
+```
+
+Each trigger has its own target and metric type, and each shows up as its own metric in the HPA. The cost is five Trino queries per poll.
+
+### As one query
+
+The same signals folded into one `greatest(...)`, with the memory pressure converted into a worker count:
+
+```yaml
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: trino-worker
+  namespace: trino
+spec:
+  scaleTargetRef:
+    name: trino-worker
+  pollingInterval: 10
+  minReplicaCount: 1
+  maxReplicaCount: 20
+  triggers:
+    - type: external
+      metricType: AverageValue
+      useCachedMetrics: true
+      metadata:
+        scalerAddress: keda-trino-scaler.trino.svc.cluster.local:9090
+        serverAddress: https://trino.example.com
+        targetQueryValue: "1"
+        query: |-
+          SELECT greatest(
+            ceil(n.workers * m.pressure / 0.8),
+            coalesce(r.required, 0),
+            if(m.blocked > 0, n.workers + m.blocked, 0),
+            ceil(g.running / 10e0),
+            ceil(g.queued / 10e0))
+          FROM (SELECT coalesce(max(CAST(reserveddistributedbytes AS double) / nullif(totaldistributedbytes, 0)), 0) AS pressure,
+                       max(blockednodes) AS blocked
+                FROM jmx.current."trino.memory:name=general,type=clustermemorypool") m,
+               (SELECT max(activeworkercount) AS workers
+                FROM jmx.current."trino.node:name=coordinatornodemanager") n,
+               (SELECT max(requiredworkers) AS required
+                FROM jmx.current."trino.execution:name=clustersizemonitor") r,
+               (SELECT max(runningqueries) AS running, max(queuedqueries) AS queued
+                FROM jmx.current."trino.execution.resourcegroups:name=global,type=internalresourcegroup") g
+```
+
+This costs one Trino query per poll and puts one number in the HPA. The cost is that the HPA shows only the combined value, so you cannot see which signal drove a scale-up without running the parts by hand. One failing part fails the whole query.
+
+## Any workload on any query
+
+The scaler does not need Trino to be the thing it scales. Any ScaledObject can use any query that returns one number, as in the row-count example above. The Trino user then needs `SELECT` on the tables the query reads. The access rules above show how to grant exactly that and nothing more.
+
+## What to know
+
+- Every poll is a real Trino query. It needs at least one worker, it takes a resource-group slot, it appears in the query list and in event listeners, and it carries the source `keda-trino-scaler` so you can filter it.
+- A coordinator that runs no splits cannot answer any query with zero workers. Trino workers cannot be scaled from zero this way. Keep `minReplicaCount: 1`.
+- KEDA polls all triggers of a ScaledObject at the same time, and each poll is itself a running query. For that reason the examples count running and queued queries from a user-facing resource group with `jmxExport: true` that the scaler's user is not part of, and not from the global `QueryManager` MBean, where the polls would count each other.
+- When a query fails, the scaler returns an error and KEDA applies the ScaledObject's `fallback` if one is set.
+
+## Not supported
+
+- Authentication other than username and password: no JWT, OAuth2, Kerberos or client certificates.
+- A custom CA for the Trino server certificate.
+- More than one set of credentials per scaler deployment.
+- Push scaling (`external-push`).
+- TLS on the scaler's gRPC port.
+
+## Development
+
+```sh
+make test        # go vet and go test -race
+make chart-lint  # helm lint, required values and rendered content
+make e2e         # builds the image and runs the integration test
+```
+
+`make test` and `make build` use a local Go toolchain if there is one and a Go container otherwise.
+
+`make e2e` needs Docker, kubectl, helm and curl. It downloads its own `kind` into `.bin/` and writes its own kubeconfig, `.bin/e2e-kubeconfig`, so it never touches your current kubeconfig. It creates a kind cluster, installs KEDA, the scaler and a Trino cluster, and checks that:
+
+- `keda` can run the documented queries and is denied everything else.
+- A second workload scales 0 to 2 and back to 0 on a row count.
+- Trino workers scale from 1 to 3 under load and back to 1.
+- A trigger naming a host outside the allowlist is rejected.
+
+The cluster is deleted at the end. Set `KEEP_CLUSTER=1` to keep it for inspection, then use `KUBECONFIG=.bin/e2e-kubeconfig`.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).
