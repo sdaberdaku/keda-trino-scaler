@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -457,5 +459,27 @@ func TestPasswordNeedsTLS(t *testing.T) {
 	}
 	if _, err := getMetric(t, newScaler(f, Config{}), meta(f)); err != nil {
 		t.Fatalf("no password over http: %v", err)
+	}
+}
+
+func TestRejectionIsLogged(t *testing.T) {
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+
+	s := NewScaler(Config{Username: "keda", Password: "secret-password", AllowedHosts: []string{"trino.example.com"}, HTTPClient: http.DefaultClient})
+	_, err := s.GetMetricSpec(context.Background(), ref(map[string]string{
+		"serverAddress": "https://not-allowed.example.com", "query": "SELECT 1", "targetQueryValue": "5",
+	}))
+	wantCode(t, err, codes.InvalidArgument)
+	out := buf.String()
+	for _, want := range []string{"not-allowed.example.com", `"name":"so"`, `"namespace":"ns"`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log %q does not contain %s", out, want)
+		}
+	}
+	if strings.Contains(out, "secret-password") {
+		t.Errorf("log leaks the password: %q", out)
 	}
 }

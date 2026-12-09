@@ -252,8 +252,18 @@ func toFloat(raw any, typ string) (float64, error) {
 	return v, nil
 }
 
-func (s *Scaler) query(ctx context.Context, ref *externalscaler.ScaledObjectRef) (*params, float64, error) {
+// parseRef validates the metadata of ref and logs a rejection, so every RPC reports it in one place.
+// The message is the gRPC error text; it never contains credentials.
+func (s *Scaler) parseRef(ref *externalscaler.ScaledObjectRef) (*params, error) {
 	p, err := s.parse(ref.GetScalerMetadata())
+	if status.Code(err) == codes.InvalidArgument {
+		slog.Warn("trigger rejected", "name", ref.GetName(), "namespace", ref.GetNamespace(), "reason", status.Convert(err).Message())
+	}
+	return p, err
+}
+
+func (s *Scaler) query(ctx context.Context, ref *externalscaler.ScaledObjectRef) (*params, float64, error) {
+	p, err := s.parseRef(ref)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -270,7 +280,7 @@ func (s *Scaler) IsActive(ctx context.Context, ref *externalscaler.ScaledObjectR
 }
 
 func (s *Scaler) GetMetricSpec(_ context.Context, ref *externalscaler.ScaledObjectRef) (*externalscaler.GetMetricSpecResponse, error) {
-	p, err := s.parse(ref.GetScalerMetadata())
+	p, err := s.parseRef(ref)
 	if err != nil {
 		return nil, err
 	}

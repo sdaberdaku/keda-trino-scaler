@@ -249,7 +249,7 @@ pass "case 3: trino-worker 1 -> 3 -> 1 under load, never 0"
 log "case 4: disallowed host"
 kubectl apply -f "$E2E/rejected.yaml"
 wait_for "ScaledObject workload/rejected not Ready" 90 'test "$(condition workload rejected Ready)" = False'
-# The scaler itself does not log a rejection; its InvalidArgument error reaches KEDA's operator log.
-wait_for "KEDA operator log shows the scaler rejecting not-allowed.example.com" 60 \
-  'kubectl -n keda logs deploy/keda-operator | grep "is not in the allowed hosts" | grep -q not-allowed.example.com'
+wait_for "scaler log names not-allowed.example.com" 60 \
+  'kubectl -n trino logs deploy/keda-trino-scaler | grep "trigger rejected" | grep -q not-allowed.example.com'
+log "scaler: $(kubectl -n trino logs deploy/keda-trino-scaler | grep -m1 'trigger rejected')"
 pass "case 4: a host outside the allowlist is rejected"
