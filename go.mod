@@ -1,6 +1,6 @@
 module github.com/sdaberdaku/keda-trino-scaler
 
-go 1.27
+go 1.27.5
 
 require (
 	github.com/trinodb/trino-go-client v1.6.0
