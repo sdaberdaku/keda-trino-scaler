@@ -30,10 +30,26 @@ const (
 
 // Config is the process-level configuration of a Scaler.
 type Config struct {
-	Username     string
-	Password     string
+	Username        string
+	Password        string
+	AccessToken     string
+	AccessTokenFile string      // read again for every query
+	ClientCertFile  string      // only to know that a certificate is configured; the TLS settings are in HTTPClient
+	ExtraHeaders    http.Header // added to every request to an allowed host
+
+	OAuth2ClientID      string // client credentials grant; the client secret goes only to OAuth2TokenEndpoint
+	OAuth2ClientSecret  string
+	OAuth2TokenEndpoint string // https URL; its host is reachable besides AllowedHosts
+	OAuth2Scope         string
+
+	KerberosKeytabFile  string
+	KerberosPrincipal   string
+	KerberosRealm       string
+	KerberosConfigFile  string
+	KerberosServiceName string // "" = the Go client's default, trino
+
 	AllowedHosts []string     // hostnames, compared case-insensitively
-	HTTPClient   *http.Client // nil = the Trino client's default; tests inject a TLS test client
+	HTTPClient   *http.Client // nil = the Trino client's default; carries the CA and client certificate settings
 }
 
 // Scaler is a KEDA external scaler that returns the single number a Trino
@@ -45,8 +61,19 @@ type Scaler struct {
 	client  *http.Client // cfg.HTTPClient with every request checked against allowed
 	ttl     time.Duration
 
+	dbMu sync.Mutex
+	dbs  map[dbKey]*dbEntry // one pool per server, catalog and schema, so the client keeps its OAuth2 token and Kerberos login
+
 	mu    sync.Mutex
 	cache map[cacheKey]*cacheEntry // never pruned: one entry per distinct trigger; add eviction if triggers churn
+}
+
+type dbKey struct{ server, catalog, schema string }
+
+// dbEntry is a pool and the access token it was built with.
+type dbEntry struct {
+	db    *sql.DB
+	token string
 }
 
 type cacheKey struct{ server, catalog, schema, query string }
@@ -72,21 +99,50 @@ func NewScaler(cfg Config) *Scaler {
 			base = c.Transport
 		}
 	}
-	client.Transport = allowlistTransport{base: base, allowed: allowed}
-	return &Scaler{cfg: cfg, allowed: allowed, client: client, ttl: cacheTTL, cache: map[cacheKey]*cacheEntry{}}
+	tr := allowlistTransport{base: base, allowed: allowed, headers: cfg.ExtraHeaders, httpsOnly: cfg.needsHTTPS()}
+	if cfg.OAuth2TokenEndpoint != "" {
+		tr.tokenEndpoint, _ = url.Parse(cfg.OAuth2TokenEndpoint) // loadConfig has checked it
+	}
+	client.Transport = tr
+	return &Scaler{cfg: cfg, allowed: allowed, client: client, ttl: cacheTTL, cache: map[cacheKey]*cacheEntry{}, dbs: map[dbKey]*dbEntry{}}
 }
 
 // allowlistTransport refuses any request whose host is not allowed. The Trino
 // client follows the nextUri a server returns, so serverAddress alone does not
 // bound where the credentials go.
 type allowlistTransport struct {
-	base    http.RoundTripper
-	allowed map[string]bool
+	base          http.RoundTripper
+	allowed       map[string]bool
+	headers       http.Header
+	httpsOnly     bool     // a secret travels with the requests: refuse every request that is not https
+	tokenEndpoint *url.URL // the one URL besides the allowed hosts: the Go client posts the client credentials there
+}
+
+// isTokenRequest is true for the client-credentials request, which must reach
+// an operator-configured host that is not a Trino host. Nothing else is let
+// through to that host, so a nextUri cannot point Trino's requests at it.
+func (t allowlistTransport) isTokenRequest(r *http.Request) bool {
+	u := t.tokenEndpoint
+	return u != nil && r.Method == http.MethodPost && r.URL.Scheme == "https" && strings.EqualFold(r.URL.Host, u.Host) &&
+		strings.TrimSuffix(r.URL.Path, "/") == strings.TrimSuffix(u.Path, "/")
 }
 
 func (t allowlistTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if t.httpsOnly && r.URL.Scheme != "https" {
+		// The Go client follows server-supplied URIs (spooled segments, redirects), so serverAddress alone does not keep the secrets off plain HTTP.
+		return nil, fmt.Errorf("request to host %q refused: scheme %q, HTTPS is required when a credential, client certificate or extra header is configured", r.URL.Hostname(), r.URL.Scheme)
+	}
 	if h := strings.ToLower(r.URL.Hostname()); !t.allowed[h] {
+		if t.isTokenRequest(r) {
+			return t.base.RoundTrip(r) // no extra headers: this is not a Trino host
+		}
 		return nil, fmt.Errorf("request to host %q refused: not in the allowed hosts", h)
+	}
+	if len(t.headers) > 0 {
+		r = r.Clone(r.Context()) // a RoundTripper must not change the request it is given
+		for k, v := range t.headers {
+			r.Header[k] = v
+		}
 	}
 	return t.base.RoundTrip(r)
 }
@@ -141,8 +197,8 @@ func (s *Scaler) parse(md map[string]string) (*params, error) {
 	if !s.allowed[strings.ToLower(u.Hostname())] {
 		return nil, invalid("host %q is not in the allowed hosts", u.Hostname())
 	}
-	if s.cfg.Password != "" && u.Scheme != "https" {
-		return nil, invalid("a Trino password is configured, so serverAddress must use HTTPS")
+	if s.cfg.needsHTTPS() && u.Scheme != "https" {
+		return nil, invalid("a credential, client certificate or extra header is configured, so serverAddress must use HTTPS")
 	}
 	p.server = &url.URL{Scheme: u.Scheme, Host: u.Host}
 
@@ -192,30 +248,53 @@ func (s *Scaler) value(ctx context.Context, p *params) (float64, error) {
 	return v, nil
 }
 
-// runQuery opens a connection for one query and closes it; the HTTP client
-// pools the sockets.
+// dbFor returns the pool for p's server, catalog and schema, built on first
+// use. A token from a file can rotate: a pool built with another token is
+// replaced and closed. Known limit: a query that picked the old pool a moment
+// before the swap fails once with Unavailable; KEDA retries on its next poll.
+func (s *Scaler) dbFor(p *params, token string) (*sql.DB, error) {
+	key := dbKey{p.server.String(), p.catalog, p.schema}
+	s.dbMu.Lock()
+	defer s.dbMu.Unlock()
+	e := s.dbs[key]
+	if e != nil && e.token == token {
+		return e.db, nil
+	}
+	connector, err := trino.NewConnector(s.trinoConfig(p, token))
+	if err != nil {
+		return nil, err
+	}
+	if e != nil {
+		e.db.Close()
+	}
+	e = &dbEntry{db: sql.OpenDB(connector), token: token}
+	s.dbs[key] = e
+	return e.db, nil
+}
+
+// Close closes every pool. Call it when the server has stopped.
+func (s *Scaler) Close() {
+	s.dbMu.Lock()
+	defer s.dbMu.Unlock()
+	for k, e := range s.dbs {
+		e.db.Close()
+		delete(s.dbs, k)
+	}
+}
+
+// runQuery runs one query on the pool of its server.
 func (s *Scaler) runQuery(ctx context.Context, p *params) (float64, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 
-	server := *p.server
-	if s.cfg.Password != "" {
-		server.User = url.UserPassword(s.cfg.Username, s.cfg.Password)
-	} else {
-		server.User = url.User(s.cfg.Username)
-	}
-	connector, err := trino.NewConnector(&trino.Config{
-		ServerURI:  server.String(),
-		Source:     source,
-		Catalog:    p.catalog,
-		Schema:     p.schema,
-		HTTPClient: s.client,
-	})
+	token, err := s.cfg.token()
 	if err != nil {
 		return 0, err
 	}
-	db := sql.OpenDB(connector)
-	defer db.Close()
+	db, err := s.dbFor(p, token)
+	if err != nil {
+		return 0, err
+	}
 
 	rows, err := db.QueryContext(ctx, p.query)
 	if err != nil {
@@ -240,6 +319,39 @@ func (s *Scaler) runQuery(ctx context.Context, p *params) (float64, error) {
 		return 0, err
 	}
 	return toFloat(raw, types[0].DatabaseTypeName())
+}
+
+// trinoConfig is the Go client's configuration for one query.
+func (s *Scaler) trinoConfig(p *params, token string) *trino.Config {
+	server := *p.server
+	if s.cfg.Password != "" {
+		server.User = url.UserPassword(s.cfg.Username, s.cfg.Password)
+	} else {
+		server.User = url.User(s.cfg.Username)
+	}
+	c := &trino.Config{
+		ServerURI:   server.String(),
+		Source:      source,
+		Catalog:     p.catalog,
+		Schema:      p.schema,
+		AccessToken: token,
+		HTTPClient:  s.client,
+	}
+	if s.cfg.OAuth2ClientID != "" {
+		c.OAuth2ClientID = s.cfg.OAuth2ClientID
+		c.OAuth2ClientSecret = s.cfg.OAuth2ClientSecret
+		c.OAuth2TokenEndpoint = s.cfg.OAuth2TokenEndpoint
+		c.OAuth2Scope = s.cfg.OAuth2Scope
+	}
+	if s.cfg.KerberosPrincipal != "" {
+		c.KerberosEnabled = true
+		c.KerberosKeytabPath = s.cfg.KerberosKeytabFile
+		c.KerberosPrincipal = s.cfg.KerberosPrincipal
+		c.KerberosRealm = s.cfg.KerberosRealm
+		c.KerberosConfigPath = s.cfg.KerberosConfigFile
+		c.KerberosRemoteServiceName = s.cfg.KerberosServiceName
+	}
+	return c
 }
 
 // toFloat accepts the numeric Trino types; decimals arrive as strings, any

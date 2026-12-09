@@ -73,6 +73,13 @@ func columnJSON(typ string) map[string]any {
 // 1-based request number and the query text.
 func fakeTrino(t *testing.T, useTLS bool, answer func(n int, query string) reply) *fake {
 	t.Helper()
+	return fakeTrinoWith(t, useTLS, nil, answer)
+}
+
+// fakeTrinoWith is fakeTrino with a hook to change the unstarted server, for
+// example to require client certificates.
+func fakeTrinoWith(t *testing.T, useTLS bool, tweak func(*httptest.Server), answer func(n int, query string) reply) *fake {
+	t.Helper()
 	f := &fake{replies: map[string]reply{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/statement", func(w http.ResponseWriter, r *http.Request) {
@@ -125,10 +132,14 @@ func fakeTrino(t *testing.T, useTLS bool, answer func(n int, query string) reply
 		json.NewEncoder(w).Encode(out)
 	})
 	mux.HandleFunc("DELETE /v1/statement/executing/{id}/0", func(w http.ResponseWriter, r *http.Request) {})
+	f.Server = httptest.NewUnstartedServer(mux)
+	if tweak != nil {
+		tweak(f.Server)
+	}
 	if useTLS {
-		f.Server = httptest.NewTLSServer(mux)
+		f.Server.StartTLS()
 	} else {
-		f.Server = httptest.NewServer(mux)
+		f.Server.Start()
 	}
 	t.Cleanup(f.Close)
 	return f
