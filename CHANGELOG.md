@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0
+## 1.0.0
 
 - KEDA external scaler that runs a SQL query against a Trino coordinator and returns the single number in the result.
 - Trigger parameters `serverAddress`, `query`, `targetQueryValue`, `activationTargetQueryValue`, `catalog`, `schema` and `queryTimeout`.
