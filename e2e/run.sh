@@ -10,7 +10,7 @@ BIN=$ROOT/.bin
 # renovate: datasource=github-releases depName=kubernetes-sigs/kind
 KIND_VERSION=v0.33.0
 # renovate: datasource=docker depName=kindest/node
-NODE_IMAGE=kindest/node:v1.35.8
+NODE_IMAGE=kindest/node:v1.37.0
 # renovate: datasource=helm depName=keda registryUrl=https://kedacore.github.io/charts
 KEDA_CHART_VERSION=2.20.2
 # renovate: datasource=helm depName=trino registryUrl=https://trinodb.github.io/charts
