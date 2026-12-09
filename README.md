@@ -46,6 +46,8 @@ Chart values:
 | `image.repository`, `image.tag`, `image.pullPolicy` | `ghcr.io/sdaberdaku/keda-trino-scaler`, chart `appVersion`, `IfNotPresent` | Container image |
 | `imagePullSecrets` | `[]` | Pull secrets |
 | `service.port` | `9090` | gRPC port of the Service and of the container |
+| `networkPolicy.enabled` | `false` | Create a NetworkPolicy that admits ingress to the scaler only from KEDA's namespace |
+| `networkPolicy.kedaNamespace` | `keda` | Namespace KEDA runs in, used by the NetworkPolicy |
 | `resources`, `nodeSelector`, `tolerations`, `affinity` | empty | Scheduling and sizing |
 | `podAnnotations`, `podLabels`, `nameOverride`, `fullnameOverride` | empty | Metadata |
 
@@ -108,9 +110,28 @@ Result rules:
 
 - One row and one numeric column (bigint, double, decimal and the like). With several rows the first is used.
 - NULL, no rows, more than one column, a non-numeric type, NaN or infinity, a timeout and a Trino error are errors. The scaler never reports 0 for them. KEDA's `fallback` decides what happens.
+- A negative result reaches the HPA as 0, because KEDA only uses values above 0. Write queries that return 0 or more.
 - A result is reused for 2 seconds, so the two calls KEDA makes per poll cost one Trino query. Errors are not cached.
 
 Set `useCachedMetrics: true`. The HPA then reads KEDA's cached value and does not cause more queries between polls.
+
+## Security model
+
+The scaler runs the SQL that a trigger names, as its own Trino user. Whoever can create a ScaledObject that points at the scaler, in any namespace, can run any query that user may run and read the result as a number through the HPA. The Trino access rules for that user are the data boundary, so grant it only what the triggers need.
+
+The gRPC port has no authentication. Any pod that can reach it can do the same without a ScaledObject. KEDA's operator is the only component that calls the scaler, so restrict the port to KEDA's namespace with the chart's network policy:
+
+```yaml
+networkPolicy:
+  enabled: true
+  kedaNamespace: keda
+```
+
+The policy only has an effect if the cluster's network plugin enforces NetworkPolicy.
+
+The host allowlist protects the password. Every request the scaler makes, including the follow-up requests that Trino's protocol asks for, goes only to the listed hostnames, and a password is sent only over HTTPS. The allowlist matches hostnames, not ports.
+
+The trigger's author chooses `queryTimeout`. To bound query time and cost on the Trino side, set limits for the scaler's user there, for example `query_max_execution_time` through Trino's session property manager, and keep the scaler's user in its own small resource group.
 
 ## Scaling Trino workers from its own metrics
 
@@ -262,6 +283,8 @@ spec:
 
 Each trigger has its own target and metric type, and each shows up as its own metric in the HPA. The cost is five Trino queries per poll.
 
+Scaling in stops workers. Configure Trino's graceful shutdown for the workers if running queries must finish first.
+
 ### As one query
 
 This folds the five signals into one number with `greatest(...)`. It is not identical to the separate triggers: the memory pressure is converted into a worker count with Trino's active worker count (`activeworkercount`), where the separate trigger lets the HPA use its own current replica count.
@@ -307,7 +330,7 @@ spec:
 This costs one Trino query per poll and puts one number in the HPA. The two forms differ in these ways:
 
 - The memory conversion uses Trino's active worker count, the separate trigger uses the HPA's current replica count. The two differ while workers are starting or stopping, and the HPA tolerance applies to a different quantity.
-- If any part returns NULL, for example because a JMX row is missing, the whole query returns NULL and the scaler returns an error. Only the required-workers part is wrapped in `coalesce`.
+- The active worker count and the running and queued counts can be NULL, and a NULL in any argument of `greatest` makes the whole query return NULL, so the scaler returns an error. The memory-pressure and required-workers parts are wrapped in `coalesce`, and the blocked-nodes part treats NULL as 0. A missing MBean table is not NULL: Trino fails the query with a "table does not exist" error, and the scaler returns an error for that too.
 - The HPA shows only the combined value, so you cannot see which signal drove a scale-up without running the parts by hand.
 
 The folded query is executed by the integration test as `keda`, but its scaling behaviour is not tested.
@@ -334,6 +357,7 @@ The first replaces the `keda` `jmx` rule in `catalogs`. The second goes in `tabl
 - A coordinator that runs no splits cannot answer any query with zero workers. Trino workers cannot be scaled from zero this way. Keep `minReplicaCount: 1`.
 - KEDA polls all triggers of a ScaledObject at the same time, and each poll is itself a running query. For that reason the examples count running and queued queries from a user-facing resource group with `jmxExport: true` that the scaler's user is not part of, and not from the global `QueryManager` MBean, where the polls would count each other.
 - When a query fails, the scaler returns an error and KEDA applies the ScaledObject's `fallback` if one is set.
+- Trino creates a resource group, and exports its MBean, when the first query is assigned to it. After every coordinator start, the `global` group's table does not exist until a user query has run. Until then the running-queries and queued-queries triggers and the folded query fail with a "table does not exist" error, and KEDA sees a failing trigger. Choose `fallback.replicas` with that in mind (it applies after `failureThreshold` failed polls), or run any query as a normal user after the coordinator starts.
 
 ## Not supported
 
@@ -353,9 +377,10 @@ make e2e         # builds the image and runs the integration test
 
 `make test` and `make build` use a local Go toolchain if there is one and a Go container otherwise.
 
-`make e2e` needs Docker, kubectl, helm and curl. It downloads its own `kind` into `.bin/` and writes its own kubeconfig, `.bin/e2e-kubeconfig`, so it never touches your current kubeconfig. It creates a kind cluster, installs KEDA, the scaler and a Trino cluster, and checks that:
+`make e2e` runs on Linux and needs Docker, kubectl, helm and curl. It downloads a Linux `kind` binary into `.bin/` and writes its own kubeconfig, `.bin/e2e-kubeconfig`, so it never touches your current kubeconfig. It creates a kind cluster, installs KEDA, the scaler and a Trino cluster, and checks that:
 
-- `keda` can run the row-count query and the five signal queries plus the folded query, each returning a number, and is denied everything else.
+- `keda` can run the row-count query and the five signal queries plus the folded query, each returning a number. It is denied the JVM runtime MBean, a wildcard table name, the `QueryManager` MBean and another catalog.
+- A pod in another namespace cannot open a TCP connection to the scaler, while the same probe reaches the Trino coordinator. The scaling checks below pass with the network policy on, which shows that KEDA still reaches the scaler.
 - A second workload scales 0 to 2 and back to 0 on a row count.
 - Trino workers scale from 1 to 3 under load and back to 1. This exercises the running-queries signal. The other signal queries and the folded query are only executed as `keda` and checked for a numeric result.
 - A trigger naming a host outside the allowlist is rejected.

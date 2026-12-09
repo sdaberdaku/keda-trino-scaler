@@ -117,6 +117,8 @@ triggering more queries between polls.
   a gRPC error.
 - Bad or missing metadata and a host outside the allowlist are `InvalidArgument`; query failures are
   `Unavailable`.
+- Every HTTP request the scaler makes, including the follow-ups Trino's protocol asks for, is refused
+  unless its host is allowlisted.
 - Every query carries the source `keda-trino-scaler`, so it can be recognised in Trino.
 - The gRPC port is plaintext and also serves the standard gRPC health service. `StreamIsActive` is
   not implemented.
@@ -137,9 +139,11 @@ triggering more queries between polls.
 ### Packaging
 
 - Image `ghcr.io/sdaberdaku/keda-trino-scaler`, static binary on a distroless base, amd64 and arm64.
-- Chart `oci://ghcr.io/sdaberdaku/charts/keda-trino-scaler`: Deployment, Service, ServiceAccount.
-  Values: image, `trino.existingSecret` (keys `username`, optional `password`), `trino.allowedHosts`,
-  resources and scheduling. Restricted pod security settings by default.
+- Chart `oci://ghcr.io/sdaberdaku/charts/keda-trino-scaler`: Deployment, Service, ServiceAccount and an
+  optional NetworkPolicy that admits the gRPC port only from KEDA's namespace. Values: image,
+  `trino.existingSecret` (keys `username`, optional `password`), `trino.allowedHosts`,
+  `networkPolicy.enabled`, `networkPolicy.kedaNamespace`, resources and scheduling. Restricted pod
+  security settings by default.
 
 ## Testing
 
@@ -148,10 +152,13 @@ triggering more queries between polls.
 - Integration test on kind with real KEDA and a real Trino cluster (coordinator and workers):
   1. The `keda` user can run the trigger queries and is denied `java.lang:type=runtime`, a wildcard
      table name and other catalogs.
-  2. A second workload scales 0 -> 2 -> 0 on a row count (activation path).
-  3. Trino workers scale 1 -> 3 under query load and back to 1 when it ends, driven by the resource
+  2. The five worker-scaling signal queries and their folded form each return one number as `keda`.
+  3. Only KEDA's namespace reaches the scaler: a probe pod in another namespace cannot open a TCP
+     connection to it, while the same probe reaches the Trino coordinator.
+  4. A second workload scales 0 -> 2 -> 0 on a row count (activation path).
+  5. Trino workers scale 1 -> 3 under query load and back to 1 when it ends, driven by the resource
      group's running-query count.
-  4. A trigger naming a host outside the allowlist is rejected.
+  6. A trigger naming a host outside the allowlist is rejected.
 
 ## Left to the builder
 
