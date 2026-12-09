@@ -10,6 +10,6 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /keda-trino-scaler /keda-trino-scaler
-USER nonroot
+USER 65532:65532
 EXPOSE 9090
 ENTRYPOINT ["/keda-trino-scaler"]
