@@ -9,9 +9,10 @@ DOCKER_RUN = docker run --rm -v $(CURDIR):/src -w /src \
 	-v $(CACHE_DIR)/go:/go -v $(CACHE_DIR)/build:/.cache/go-build \
 	-e GOCACHE=/.cache/go-build
 GO = $(DOCKER_RUN) -u $(shell id -u):$(shell id -g) -e HOME=/tmp $(GO_IMAGE) go
+GO_STATIC = $(DOCKER_RUN) -u $(shell id -u):$(shell id -g) -e HOME=/tmp -e CGO_ENABLED=0 $(GO_IMAGE) go
 else
-DOCKER_RUN =
 GO = go
+GO_STATIC = CGO_ENABLED=0 go
 endif
 
 .PHONY: proto test build tidy image chart-lint e2e
@@ -41,7 +42,7 @@ test: | $(CACHE_DIR)/go $(CACHE_DIR)/build
 	$(GO) test -race ./...
 
 build: | $(CACHE_DIR)/go $(CACHE_DIR)/build
-	$(GO) build -o bin/keda-trino-scaler ./cmd/keda-trino-scaler
+	$(GO_STATIC) build -trimpath -o bin/keda-trino-scaler .
 
 image chart-lint e2e:
 	@echo not implemented yet
