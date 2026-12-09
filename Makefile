@@ -1,3 +1,4 @@
+# renovate: datasource=docker depName=golang
 GO_IMAGE ?= golang:1.27
 IMAGE ?= keda-trino-scaler:dev
 PROTOC_GEN_GO_VERSION ?= v1.36.12

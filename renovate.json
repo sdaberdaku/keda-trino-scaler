@@ -1,0 +1,15 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
+  "gomod": { "postUpdateOptions": ["gomodTidy"] },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Versions pinned under a '# renovate: datasource=... depName=...' comment",
+      "managerFilePatterns": ["/^Makefile$/", "/^e2e/run\\.sh$/"],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: registryUrl=(?<registryUrl>\\S+))?\\n[A-Z_]+ *\\??= *(?:\\S*:)?(?<currentValue>v?\\d[\\w.+-]*)"
+      ]
+    }
+  ]
+}
