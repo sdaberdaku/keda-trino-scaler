@@ -1,4 +1,5 @@
 GO_IMAGE ?= golang:1.27
+IMAGE ?= keda-trino-scaler:dev
 PROTOC_GEN_GO_VERSION ?= v1.36.12
 PROTOC_GEN_GO_GRPC_VERSION ?= v1.6.2
 CACHE_DIR ?= $(HOME)/.cache/keda-trino-scaler
@@ -44,6 +45,9 @@ test: | $(CACHE_DIR)/go $(CACHE_DIR)/build
 build: | $(CACHE_DIR)/go $(CACHE_DIR)/build
 	$(GO_STATIC) build -trimpath -o bin/keda-trino-scaler .
 
-image chart-lint e2e:
+image:
+	docker build -t $(IMAGE) .
+
+chart-lint e2e:
 	@echo not implemented yet
 	@exit 1

@@ -1,0 +1,7 @@
+.git
+.*
+bin
+.bin
+docs
+e2e
+charts
