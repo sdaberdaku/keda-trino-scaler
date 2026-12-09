@@ -66,7 +66,7 @@ worker:
 # File-based access control. The first matching rule wins and regexes match the whole value.
 # `keda` may read the jmx and memory catalogs and, within them, only the exact tables its
 # trigger queries name. The JMX catalog also exposes the JVM arguments and system properties
-# (java.lang:type=Runtime), so the table rule names one MBean table and the last rule denies the rest.
+# (java.lang:type=Runtime), so the table rule names the four MBean tables the worker-scaling queries read and the last rule denies the rest.
 accessControl:
   type: configmap
   rules:
@@ -80,7 +80,7 @@ accessControl:
         "tables": [
           {"user": "admin", "privileges": ["SELECT", "INSERT", "DELETE", "UPDATE", "OWNERSHIP"]},
           {"user": "keda", "catalog": "jmx", "schema": "current",
-           "table": "trino\\.execution\\.resourcegroups:name=global,type=internalresourcegroup",
+           "table": "(trino\\.execution\\.resourcegroups:name=global,type=internalresourcegroup|trino\\.memory:name=general,type=clustermemorypool|trino\\.execution:name=clustersizemonitor|trino\\.node:name=coordinatornodemanager)",
            "privileges": ["SELECT"]},
           {"user": "keda", "catalog": "memory", "schema": "default", "table": "jobs", "privileges": ["SELECT"]},
           {"user": "keda", "privileges": []}

@@ -179,8 +179,47 @@ out=$(trino_sql keda 'SELECT count(*) FROM memory.default.jobs') || fail "keda c
 [ "$out" = 0 ] || fail "row count query returned '$out', want 0"
 expect_denied 'SELECT * FROM jmx.current."java.lang:type=runtime"'
 expect_denied 'SELECT * FROM jmx.current."trino.execution.resourcegroups:*"'
+expect_denied 'SELECT * FROM jmx.current."trino.execution:name=querymanager"'
 expect_denied 'SELECT 1 FROM tpch.tiny.nation'
 pass "case 1: access rules"
+
+# ---------------------------------------------------------------- case 1b: worker signals
+
+log "case 1b: worker signals"
+# expect_number NAME SQL: as keda the query returns exactly one numeric value.
+expect_number() {
+  local out
+  out=$(trino_sql keda "$2") || fail "keda cannot run the $1 query: $out"
+  grep -Eq '^-?[0-9]+(\.[0-9]+)?(E-?[0-9]+)?$' <<<"$out" || fail "the $1 query did not return one number: $out"
+  log "signal $1 = $out"
+}
+expect_number "memory pressure" 'SELECT coalesce(max(CAST(reserveddistributedbytes AS double) / nullif(totaldistributedbytes, 0)), 0)
+FROM jmx.current."trino.memory:name=general,type=clustermemorypool"'
+expect_number "required workers" 'SELECT max(requiredworkers)
+FROM jmx.current."trino.execution:name=clustersizemonitor"'
+expect_number "blocked nodes" 'SELECT if(m.blocked > 0, n.workers + m.blocked, 0)
+FROM (SELECT max(blockednodes) AS blocked FROM jmx.current."trino.memory:name=general,type=clustermemorypool") m,
+     (SELECT max(activeworkercount) AS workers FROM jmx.current."trino.node:name=coordinatornodemanager") n'
+expect_number "running queries" 'SELECT ceil(max(runningqueries) / 10e0)
+FROM jmx.current."trino.execution.resourcegroups:name=global,type=internalresourcegroup"'
+expect_number "queued queries" 'SELECT ceil(max(queuedqueries) / 10e0)
+FROM jmx.current."trino.execution.resourcegroups:name=global,type=internalresourcegroup"'
+expect_number "all five folded into one query" 'SELECT greatest(
+  ceil(n.workers * m.pressure / 0.8),
+  coalesce(r.required, 0),
+  if(m.blocked > 0, n.workers + m.blocked, 0),
+  ceil(g.running / 10e0),
+  ceil(g.queued / 10e0))
+FROM (SELECT coalesce(max(CAST(reserveddistributedbytes AS double) / nullif(totaldistributedbytes, 0)), 0) AS pressure,
+             max(blockednodes) AS blocked
+      FROM jmx.current."trino.memory:name=general,type=clustermemorypool") m,
+     (SELECT max(activeworkercount) AS workers
+      FROM jmx.current."trino.node:name=coordinatornodemanager") n,
+     (SELECT max(requiredworkers) AS required
+      FROM jmx.current."trino.execution:name=clustersizemonitor") r,
+     (SELECT max(runningqueries) AS running, max(queuedqueries) AS queued
+      FROM jmx.current."trino.execution.resourcegroups:name=global,type=internalresourcegroup") g'
+pass "case 1b: the five worker-scaling signals and their folded form each return one number as keda"
 
 # ---------------------------------------------------------------- case 2: row count, activation path
 
