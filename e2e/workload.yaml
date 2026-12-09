@@ -1,0 +1,46 @@
+# The second workload: scales on the row count of memory.default.jobs (activation path, 0 -> 2 -> 0).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: workload
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+  namespace: workload
+spec:
+  replicas: 0
+  selector:
+    matchLabels: {app: worker}
+  template:
+    metadata:
+      labels: {app: worker}
+    spec:
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests: {cpu: 10m, memory: 8Mi}
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: worker
+  namespace: workload
+spec:
+  scaleTargetRef:
+    name: worker
+  pollingInterval: 5
+  cooldownPeriod: 10
+  minReplicaCount: 0
+  maxReplicaCount: 2
+  triggers:
+    - type: external
+      metricType: AverageValue
+      useCachedMetrics: true
+      metadata:
+        scalerAddress: keda-trino-scaler.trino.svc.cluster.local:9090
+        serverAddress: http://trino.trino.svc.cluster.local:8080
+        query: SELECT count(*) FROM memory.default.jobs
+        targetQueryValue: "1"

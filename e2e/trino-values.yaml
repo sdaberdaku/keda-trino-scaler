@@ -1,0 +1,105 @@
+# Trino for the integration test (chart trino 1.45.0, Trino 484). Release name: trino, namespace: trino.
+# No authentication: the user is whatever the client sends as X-Trino-User.
+# `admin` does the setup, `keda` is the user the scaler runs as.
+
+server:
+  workers: 1
+  config:
+    query:
+      maxMemory: "1GB"
+  # Workers are owned by this block (the chart renders a ScaledObject for trino-worker).
+  # min 1: the coordinator runs no splits, so Trino cannot run a query with no worker at all.
+  keda:
+    enabled: true
+    pollingInterval: 5
+    cooldownPeriod: 300
+    minReplicaCount: 1
+    maxReplicaCount: 3
+    advanced:
+      horizontalPodAutoscalerConfig:
+        behavior:
+          scaleDown:
+            stabilizationWindowSeconds: 30
+    triggers:
+      - type: external
+        metricType: AverageValue
+        useCachedMetrics: true
+        metadata:
+          scalerAddress: keda-trino-scaler.trino.svc.cluster.local:9090
+          serverAddress: http://trino.trino.svc.cluster.local:8080
+          query: >-
+            SELECT ceil(max(runningqueries) / 2e0)
+            FROM jmx.current."trino.execution.resourcegroups:name=global,type=internalresourcegroup"
+          targetQueryValue: "1"
+
+catalogs:
+  tpch: |
+    connector.name=tpch
+    tpch.splits-per-node=4
+  jmx: |
+    connector.name=jmx
+  memory: |
+    connector.name=memory
+    memory.max-data-per-node=64MB
+
+coordinator:
+  jvm:
+    maxHeapSize: "1G"
+  config:
+    query:
+      maxMemoryPerNode: "256MB"
+  resources:
+    requests: {cpu: 250m, memory: 1536Mi}
+    limits: {cpu: "1", memory: 2Gi}
+
+worker:
+  jvm:
+    maxHeapSize: "1G"
+  config:
+    query:
+      maxMemoryPerNode: "256MB"
+  # The CPU cap keeps the coordinator responsive when the workers are busy on a one-node cluster.
+  resources:
+    requests: {cpu: 250m, memory: 1536Mi}
+    limits: {cpu: "1", memory: 2Gi}
+
+# File-based access control. The first matching rule wins and regexes match the whole value.
+# `keda` may read the jmx and memory catalogs and, within them, only the exact tables its
+# trigger queries name. The JMX catalog also exposes the JVM arguments and system properties
+# (java.lang:type=Runtime), so the table rule names one MBean table and the last rule denies the rest.
+accessControl:
+  type: configmap
+  rules:
+    rules.json: |-
+      {
+        "catalogs": [
+          {"user": "admin", "allow": "all"},
+          {"user": "keda", "catalog": "(jmx|memory)", "allow": "read-only"},
+          {"user": "keda", "allow": "none"}
+        ],
+        "tables": [
+          {"user": "admin", "privileges": ["SELECT", "INSERT", "DELETE", "UPDATE", "OWNERSHIP"]},
+          {"user": "keda", "catalog": "jmx", "schema": "current",
+           "table": "trino\\.execution\\.resourcegroups:name=global,type=internalresourcegroup",
+           "privileges": ["SELECT"]},
+          {"user": "keda", "catalog": "memory", "schema": "default", "table": "jobs", "privileges": ["SELECT"]},
+          {"user": "keda", "privileges": []}
+        ]
+      }
+
+# `global` is the group people's queries land in. It exports its counters to JMX, and the scaler
+# reads them from there. `keda` is a separate root group, so the scaler's own polls are admitted
+# when `global` is full and are not counted in `global`'s running queries.
+resourceGroups:
+  type: configmap
+  resourceGroupsConfig: |-
+    {
+      "rootGroups": [
+        {"name": "global", "softMemoryLimit": "100%", "hardConcurrencyLimit": 100, "maxQueued": 100, "jmxExport": true},
+        {"name": "keda", "softMemoryLimit": "100%", "hardConcurrencyLimit": 10, "maxQueued": 10}
+      ],
+      "selectors": [
+        {"user": "keda", "group": "keda"},
+        {"group": "global"}
+      ]
+    }

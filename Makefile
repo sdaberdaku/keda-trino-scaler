@@ -51,6 +51,5 @@ image:
 chart-lint:
 	scripts/chart-lint.sh
 
-e2e:
-	@echo not implemented yet
-	@exit 1
+e2e: image
+	e2e/run.sh

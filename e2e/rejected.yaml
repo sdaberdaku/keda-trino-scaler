@@ -1,0 +1,20 @@
+# A trigger whose serverAddress host is not in the scaler's allowed hosts: the scaler must refuse it.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: rejected
+  namespace: workload
+spec:
+  scaleTargetRef:
+    name: worker
+  pollingInterval: 5
+  minReplicaCount: 0
+  maxReplicaCount: 2
+  triggers:
+    - type: external
+      metricType: AverageValue
+      metadata:
+        scalerAddress: keda-trino-scaler.trino.svc.cluster.local:9090
+        serverAddress: http://not-allowed.example.com:8080
+        query: SELECT count(*) FROM memory.default.jobs
+        targetQueryValue: "1"

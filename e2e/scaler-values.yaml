@@ -1,0 +1,14 @@
+# keda-trino-scaler chart values for the integration test (release name: keda-trino-scaler, namespace: trino).
+image:
+  repository: keda-trino-scaler
+  tag: dev
+  pullPolicy: Never
+
+trino:
+  existingSecret: keda-trino-scaler-trino
+  allowedHosts:
+    - trino.trino.svc.cluster.local
+
+resources:
+  requests: {cpu: 50m, memory: 32Mi}
+  limits: {cpu: 200m, memory: 64Mi}
