@@ -12,7 +12,7 @@ KIND_VERSION=v0.33.0
 # renovate: datasource=docker depName=kindest/node
 NODE_IMAGE=kindest/node:v1.35.8
 # renovate: datasource=helm depName=keda registryUrl=https://kedacore.github.io/charts
-KEDA_CHART_VERSION=2.20.2
+KEDA_CHART_VERSION=2.21.1
 # renovate: datasource=helm depName=trino registryUrl=https://trinodb.github.io/charts
 TRINO_CHART_VERSION=1.45.0
 # renovate: datasource=docker depName=trinodb/trino
