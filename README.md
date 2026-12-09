@@ -45,7 +45,7 @@ Chart values:
 | `trino.allowedHosts` | none, required | Hostnames the scaler may query |
 | `image.repository`, `image.tag`, `image.pullPolicy` | `ghcr.io/sdaberdaku/keda-trino-scaler`, chart `appVersion`, `IfNotPresent` | Container image |
 | `imagePullSecrets` | `[]` | Pull secrets |
-| `service.port` | `9090` | gRPC port of the Service |
+| `service.port` | `9090` | gRPC port of the Service and of the container |
 | `resources`, `nodeSelector`, `tolerations`, `affinity` | empty | Scheduling and sizing |
 | `podAnnotations`, `podLabels`, `nameOverride`, `fullnameOverride` | empty | Metadata |
 
@@ -81,12 +81,12 @@ spec:
       useCachedMetrics: true
       metadata:
         scalerAddress: keda-trino-scaler.trino.svc.cluster.local:9090
-        serverAddress: http://trino.trino.svc.cluster.local:8080
+        serverAddress: https://trino.example.com
         query: SELECT count(*) FROM memory.default.jobs
         targetQueryValue: "1"
 ```
 
-Here `serverAddress` is plain HTTP, so the scaler must run without a password and `trino.trino.svc.cluster.local` must be in `trino.allowedHosts`. With a password, use an `https://` address.
+Plain HTTP without a password also works inside a trusted network, for example `serverAddress: http://trino.trino.svc.cluster.local:8080` with that host in `trino.allowedHosts` and no `password` key in the Secret. The integration test does this.
 
 ## Trigger reference
 
@@ -116,7 +116,7 @@ Set `useCachedMetrics: true`. The HPA then reads KEDA's cached value and does no
 
 ### Trino-side setup
 
-The integration test (`make e2e`) runs exactly this setup. It is shown here as plain Trino files.
+The integration test (`make e2e`) runs this setup. It also has a `memory` catalog, with one more catalog rule and one more table rule for the row-count example (see "Any workload on any query"). It is shown here as plain Trino files.
 
 A `jmx` catalog, `etc/catalog/jmx.properties`:
 
@@ -178,7 +178,7 @@ Selectors are first-match too, so the `keda` selector comes first. `global` is t
 
 ### The signals
 
-Five queries cover the usual reasons to add workers. The numbers in them (one worker per 10 queries, a pressure threshold of 0.8) are illustrative. Pick your own.
+Five queries cover the usual reasons to add workers. The numbers in them (one worker per 10 queries, a pressure threshold of 0.8) are illustrative. Pick your own. With the Trino Helm chart, the triggers go under `server.keda.triggers`, which is how the integration test wires them (see `e2e/trino-values.yaml`).
 
 | Signal | Query result |
 |---|---|
@@ -264,7 +264,7 @@ Each trigger has its own target and metric type, and each shows up as its own me
 
 ### As one query
 
-The same signals folded into one `greatest(...)`, with the memory pressure converted into a worker count:
+This folds the five signals into one number with `greatest(...)`. It is not identical to the separate triggers: the memory pressure is converted into a worker count with Trino's active worker count (`activeworkercount`), where the separate trigger lets the HPA use its own current replica count.
 
 ```yaml
 apiVersion: keda.sh/v1alpha1
@@ -304,11 +304,29 @@ spec:
                 FROM jmx.current."trino.execution.resourcegroups:name=global,type=internalresourcegroup") g
 ```
 
-This costs one Trino query per poll and puts one number in the HPA. The cost is that the HPA shows only the combined value, so you cannot see which signal drove a scale-up without running the parts by hand. One failing part fails the whole query.
+This costs one Trino query per poll and puts one number in the HPA. The two forms differ in these ways:
+
+- The memory conversion uses Trino's active worker count, the separate trigger uses the HPA's current replica count. The two differ while workers are starting or stopping, and the HPA tolerance applies to a different quantity.
+- If any part returns NULL, for example because a JMX row is missing, the whole query returns NULL and the scaler returns an error. Only the required-workers part is wrapped in `coalesce`.
+- The HPA shows only the combined value, so you cannot see which signal drove a scale-up without running the parts by hand.
+
+The folded query is executed by the integration test as `keda`, but its scaling behaviour is not tested.
 
 ## Any workload on any query
 
-The scaler does not need Trino to be the thing it scales. Any ScaledObject can use any query that returns one number, as in the row-count example above. The Trino user then needs `SELECT` on the tables the query reads. The access rules above show how to grant exactly that and nothing more.
+The scaler does not need Trino to be the thing it scales. Any ScaledObject can use any query that returns one number, as in the row-count example above. The Trino user then needs `SELECT` on the tables the query reads, and nothing else.
+
+For the row-count example the integration test adds a `memory` catalog and two rules to the access rules above. The `keda` catalog rule allows both catalogs, and a table rule allows `memory.default.jobs`. Both go before the `keda` deny-all rule:
+
+```json
+{"user": "keda", "catalog": "(jmx|memory)", "allow": "read-only"}
+```
+
+```json
+{"user": "keda", "catalog": "memory", "schema": "default", "table": "jobs", "privileges": ["SELECT"]}
+```
+
+The first replaces the `keda` `jmx` rule in `catalogs`. The second goes in `tables`.
 
 ## What to know
 
@@ -337,9 +355,9 @@ make e2e         # builds the image and runs the integration test
 
 `make e2e` needs Docker, kubectl, helm and curl. It downloads its own `kind` into `.bin/` and writes its own kubeconfig, `.bin/e2e-kubeconfig`, so it never touches your current kubeconfig. It creates a kind cluster, installs KEDA, the scaler and a Trino cluster, and checks that:
 
-- `keda` can run the documented queries and is denied everything else.
+- `keda` can run the row-count query and the five signal queries plus the folded query, each returning a number, and is denied everything else.
 - A second workload scales 0 to 2 and back to 0 on a row count.
-- Trino workers scale from 1 to 3 under load and back to 1.
+- Trino workers scale from 1 to 3 under load and back to 1. This exercises the running-queries signal. The other signal queries and the folded query are only executed as `keda` and checked for a numeric result.
 - A trigger naming a host outside the allowlist is rejected.
 
 The cluster is deleted at the end. Set `KEEP_CLUSTER=1` to keep it for inspection, then use `KUBECONFIG=.bin/e2e-kubeconfig`.
