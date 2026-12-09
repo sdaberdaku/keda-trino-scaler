@@ -22,3 +22,9 @@ tolerations: []
 affinity: {}
 podAnnotations: {}
 podLabels: {}
+
+# The gRPC port has no authentication, so the network is the access control.
+# When enabled, only pods in kedaNamespace may reach the scaler.
+networkPolicy:
+  enabled: false
+  kedaNamespace: keda
