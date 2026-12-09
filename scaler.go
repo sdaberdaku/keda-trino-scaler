@@ -42,6 +42,7 @@ type Scaler struct {
 	externalscaler.UnimplementedExternalScalerServer
 	cfg     Config
 	allowed map[string]bool
+	client  *http.Client // cfg.HTTPClient with every request checked against allowed
 	ttl     time.Duration
 
 	mu    sync.Mutex
@@ -62,7 +63,32 @@ func NewScaler(cfg Config) *Scaler {
 	for _, h := range cfg.AllowedHosts {
 		allowed[strings.ToLower(strings.TrimSpace(h))] = true
 	}
-	return &Scaler{cfg: cfg, allowed: allowed, ttl: cacheTTL, cache: map[cacheKey]*cacheEntry{}}
+	base := http.DefaultTransport
+	client := &http.Client{}
+	if cfg.HTTPClient != nil {
+		c := *cfg.HTTPClient // a copy: the caller's client is left alone
+		client = &c
+		if c.Transport != nil {
+			base = c.Transport
+		}
+	}
+	client.Transport = allowlistTransport{base: base, allowed: allowed}
+	return &Scaler{cfg: cfg, allowed: allowed, client: client, ttl: cacheTTL, cache: map[cacheKey]*cacheEntry{}}
+}
+
+// allowlistTransport refuses any request whose host is not allowed. The Trino
+// client follows the nextUri a server returns, so serverAddress alone does not
+// bound where the credentials go.
+type allowlistTransport struct {
+	base    http.RoundTripper
+	allowed map[string]bool
+}
+
+func (t allowlistTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if h := strings.ToLower(r.URL.Hostname()); !t.allowed[h] {
+		return nil, fmt.Errorf("request to host %q refused: not in the allowed hosts", h)
+	}
+	return t.base.RoundTrip(r)
 }
 
 // params is the validated trigger metadata.
@@ -183,7 +209,7 @@ func (s *Scaler) runQuery(ctx context.Context, p *params) (float64, error) {
 		Source:     source,
 		Catalog:    p.catalog,
 		Schema:     p.schema,
-		HTTPClient: s.cfg.HTTPClient,
+		HTTPClient: s.client,
 	})
 	if err != nil {
 		return 0, err

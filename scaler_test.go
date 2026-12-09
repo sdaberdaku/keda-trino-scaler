@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"sync"
 	"testing"
 	"time"
@@ -481,5 +482,33 @@ func TestRejectionIsLogged(t *testing.T) {
 	}
 	if strings.Contains(out, "secret-password") {
 		t.Errorf("log leaks the password: %q", out)
+	}
+}
+
+func TestNextURIOutsideAllowlistIsRefused(t *testing.T) {
+	var other int32
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&other, 1)
+	}))
+	t.Cleanup(second.Close)
+	_, port, _ := net.SplitHostPort(second.Listener.Addr().String())
+
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"id":      "q1",
+			"nextUri": "http://localhost:" + port + "/v1/statement/executing/q1/0",
+			"stats":   map[string]any{"state": "QUEUED"},
+		})
+	}))
+	t.Cleanup(first.Close)
+
+	s := NewScaler(Config{Username: "keda", AllowedHosts: []string{"127.0.0.1"}})
+	_, err := getMetric(t, s, map[string]string{"serverAddress": first.URL, "query": "SELECT 1", "targetQueryValue": "5"})
+	wantCode(t, err, codes.Unavailable)
+	if !strings.Contains(err.Error(), "localhost") {
+		t.Fatalf("error does not name the refused host: %v", err)
+	}
+	if n := atomic.LoadInt32(&other); n != 0 {
+		t.Fatalf("the host outside the allowlist received %d requests", n)
 	}
 }
