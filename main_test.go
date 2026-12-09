@@ -1,8 +1,8 @@
 package main
 
 import (
-	"net"
 	"context"
+	"net"
 	"reflect"
 	"strings"
 	"testing"

@@ -12,9 +12,11 @@ DOCKER_RUN = docker run --rm -v $(CURDIR):/src -w /src \
 	-e GOCACHE=/.cache/go-build
 GO = $(DOCKER_RUN) -u $(shell id -u):$(shell id -g) -e HOME=/tmp $(GO_IMAGE) go
 GO_STATIC = $(DOCKER_RUN) -u $(shell id -u):$(shell id -g) -e HOME=/tmp -e CGO_ENABLED=0 $(GO_IMAGE) go
+GOFMT = $(DOCKER_RUN) -u $(shell id -u):$(shell id -g) -e HOME=/tmp $(GO_IMAGE) gofmt
 else
 GO = go
 GO_STATIC = CGO_ENABLED=0 go
+GOFMT = gofmt
 endif
 
 .PHONY: proto test build tidy image chart-lint e2e
@@ -41,6 +43,8 @@ tidy: | $(CACHE_DIR)/go $(CACHE_DIR)/build
 
 test: | $(CACHE_DIR)/go $(CACHE_DIR)/build
 	$(GO) vet ./...
+	@out=$$($(GOFMT) -l $$(git ls-files '*.go' | grep -v '^externalscaler/')); \
+		if [ -n "$$out" ]; then echo "gofmt: these files are not formatted:"; echo "$$out"; exit 1; fi
 	$(GO) test -race ./...
 
 build: | $(CACHE_DIR)/go $(CACHE_DIR)/build

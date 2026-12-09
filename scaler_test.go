@@ -11,8 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -288,9 +288,13 @@ func TestCacheExpires(t *testing.T) {
 	s := newScaler(f, Config{})
 	s.ttl = 50 * time.Millisecond
 	m := meta(f)
-	getMetric(t, s, m)
+	if _, err := getMetric(t, s, m); err != nil {
+		t.Fatal(err)
+	}
 	time.Sleep(120 * time.Millisecond)
-	getMetric(t, s, m)
+	if _, err := getMetric(t, s, m); err != nil {
+		t.Fatal(err)
+	}
 	if n := f.queries(); n != 2 {
 		t.Fatalf("queries = %d, want 2", n)
 	}
@@ -510,5 +514,43 @@ func TestNextURIOutsideAllowlistIsRefused(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&other); n != 0 {
 		t.Fatalf("the host outside the allowlist received %d requests", n)
+	}
+}
+
+func TestTimeoutCancelsQueryOnServer(t *testing.T) {
+	deleted := make(chan string, 1)
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			json.NewEncoder(w).Encode(map[string]any{
+				"id":      "q1",
+				"nextUri": srv.URL + "/v1/statement/executing/q1/0",
+				"stats":   map[string]any{"state": "QUEUED"},
+			})
+		case http.MethodGet:
+			select {
+			case <-time.After(5 * time.Second):
+			case <-r.Context().Done():
+			}
+		case http.MethodDelete:
+			select {
+			case deleted <- r.URL.Path:
+			default:
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	s := NewScaler(Config{Username: "keda", AllowedHosts: []string{"127.0.0.1"}})
+	_, err := getMetric(t, s, map[string]string{"serverAddress": srv.URL, "query": "SELECT 1", "targetQueryValue": "5", "queryTimeout": "100ms"})
+	wantCode(t, err, codes.Unavailable)
+	select {
+	case path := <-deleted:
+		if path != "/v1/statement/executing/q1/0" {
+			t.Fatalf("DELETE for %q", path)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no DELETE reached the server after the timeout")
 	}
 }
