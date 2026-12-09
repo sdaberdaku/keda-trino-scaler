@@ -33,6 +33,8 @@ helm install keda-trino-scaler oci://ghcr.io/sdaberdaku/charts/keda-trino-scaler
   --set 'trino.allowedHosts={trino.example.com}'
 ```
 
+The scaler is stateless apart from its 2-second result cache, which is per pod, so it can run with more than one replica for failover. KEDA keeps one connection per trigger, so more replicas do not spread load. With more than one replica the chart also creates a PodDisruptionBudget that allows one pod to be unavailable, and the pods are spread across nodes (required when more than one node is available) and across zones (preferred).
+
 The allowlist exists so that someone who can create a ScaledObject cannot point the scaler at a host of their choice and collect the password. A trigger whose `serverAddress` host is not listed is rejected, and the scaler logs the rejection with the name and namespace of the ScaledObject.
 
 A trigger reaches the scaler at `scalerAddress`. With the release name above, the Service is `keda-trino-scaler` and the address is `keda-trino-scaler.trino.svc.cluster.local:9090`. If the release name does not contain `keda-trino-scaler`, the Service is named `<release>-keda-trino-scaler`.
@@ -45,9 +47,11 @@ Chart values:
 | `trino.allowedHosts` | none, required | Hostnames the scaler may query |
 | `image.repository`, `image.tag`, `image.pullPolicy` | `ghcr.io/sdaberdaku/keda-trino-scaler`, chart `appVersion`, `IfNotPresent` | Container image |
 | `imagePullSecrets` | `[]` | Pull secrets |
+| `replicaCount` | `1` | Number of scaler pods |
 | `service.port` | `9090` | gRPC port of the Service and of the container |
 | `networkPolicy.enabled` | `false` | Create a NetworkPolicy that admits ingress to the scaler only from KEDA's namespace |
 | `networkPolicy.kedaNamespace` | `keda` | Namespace KEDA runs in, used by the NetworkPolicy |
+| `topologySpreadConstraints` | across nodes (required) and zones (preferred) | Rendered with `tpl`. Set to `[]` to disable |
 | `resources`, `nodeSelector`, `tolerations`, `affinity` | empty | Scheduling and sizing |
 | `podAnnotations`, `podLabels`, `nameOverride`, `fullnameOverride` | empty | Metadata |
 

@@ -16,6 +16,31 @@ trino:
 service:
   port: 9090
 
+# The scaler is stateless apart from a per-pod result cache.
+replicaCount: 1
+
+# Spread scaler pods across nodes (required) and zones (preferred).
+# Rendered with tpl, so template expressions work. Set to [] to disable.
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: DoNotSchedule
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/name: '{{ include "keda-trino-scaler.name" . }}'
+        app.kubernetes.io/instance: '{{ .Release.Name }}'
+    matchLabelKeys:
+      - pod-template-hash
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/name: '{{ include "keda-trino-scaler.name" . }}'
+        app.kubernetes.io/instance: '{{ .Release.Name }}'
+    matchLabelKeys:
+      - pod-template-hash
+
 resources: {}
 nodeSelector: {}
 tolerations: []
