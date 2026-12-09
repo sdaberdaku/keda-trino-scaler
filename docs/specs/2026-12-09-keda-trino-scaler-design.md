@@ -16,7 +16,8 @@ any Trino query (rows waiting in a table, for example).
 
 ## Goals
 
-- One query in, one number out, over Trino's HTTP protocol with username and password over HTTPS.
+- One query in, one number out, over Trino's HTTP protocol, authenticated with a password, an access
+  token, OAuth2 client credentials or Kerberos over HTTPS.
 - Works with KEDA 2.20 and later as `type: external`, no change to KEDA.
 - Safe to run with a low-privilege Trino user; documents the Trino-side setup that keeps it so.
 - Ships as a container image and a Helm chart, with an integration test that scales a real Trino
@@ -28,9 +29,8 @@ any Trino query (rows waiting in a table, for example).
 - Scaling Trino workers from zero. With no workers and a coordinator that does not run splits,
   Trino cannot execute any query, so there is nothing to read. Keep one worker, or use KEDA's
   `fallback`.
-- Authentication other than username/password: no JWT, OAuth2, Kerberos, client certificates,
-  custom CA.
 - More than one set of Trino credentials per scaler deployment.
+- OAuth2 flows that need a user or a browser.
 - Several metrics from one query. Combine signals in SQL (`greatest(...)`) or use several triggers.
 - Push scaling (`external-push`), TLS on the gRPC port, the scaler's own Prometheus metrics.
 
@@ -38,7 +38,8 @@ any Trino query (rows waiting in a table, for example).
 
 - The scaler must never report 0 because something went wrong. An error is an error; KEDA's
   `fallback` decides what to do with it.
-- The scaler must never send its password to a host the operator did not list.
+- The scaler must never send a credential to a host the operator did not list. The OAuth2 client
+  secret goes only to the configured token endpoint.
 
 ## Constraints
 
@@ -46,7 +47,9 @@ any Trino query (rows waiting in a table, for example).
   the scaler, so credentials live with the scaler.
 - KEDA calls `GetMetrics` and then `IsActive` on every poll, and polls all triggers of a
   ScaledObject concurrently.
-- The Trino Go client refuses to send a password over plain HTTP.
+- The Trino Go client refuses to send a password or an access token over plain HTTP, and refuses its
+  own TLS settings when it is given an HTTP client. The scaler builds the HTTP client, so the CA and
+  the client certificate live on that client's transport.
 - Every poll is a real Trino query: it takes a resource-group slot, counts as a running query and
   reaches event listeners.
 
@@ -102,9 +105,22 @@ triggering more queries between polls.
 | Env | Required | Meaning |
 |---|---|---|
 | `TRINO_USERNAME` | yes | Trino user for every query |
-| `TRINO_PASSWORD` | no | Sent only over HTTPS; with a password set, an `http://` `serverAddress` is rejected |
+| `TRINO_PASSWORD` | no | Sent only over HTTPS |
+| `TRINO_ACCESS_TOKEN`, `TRINO_ACCESS_TOKEN_FILE` | no | Bearer token; the file is read again for every query. Not both |
+| `TRINO_OAUTH2_CLIENT_ID`, `_CLIENT_SECRET`, `_TOKEN_ENDPOINT` | no | OAuth2 client credentials; all three together, the endpoint an `https://` URL |
+| `TRINO_OAUTH2_SCOPE` | no | Scope requested from the token endpoint |
+| `TRINO_KERBEROS_KEYTAB_FILE`, `_PRINCIPAL`, `_REALM`, `_CONFIG_FILE` | no | Kerberos; all four together |
+| `TRINO_KERBEROS_SERVICE_NAME` | no | Default `trino` |
+| `TRINO_CLIENT_CERT_FILE`, `TRINO_CLIENT_KEY_FILE` | no | Client certificate, both or neither; loaded on each TLS handshake |
+| `TRINO_CA_FILE` | no | PEM CA certificates added to the system roots; read at startup |
+| `TRINO_EXTRA_HEADERS` | no | Lines of `Name: value` added to every request to Trino |
 | `TRINO_ALLOWED_HOSTS` | yes | Comma-separated hostnames; any other `serverAddress` host is rejected |
 | `LISTEN_ADDRESS` | no | Default `:9090` |
+
+At most one of password, access token, OAuth2 and Kerberos; more is a startup error that names the
+variables. The certificate, CA and header variables combine with any of them. An unset variable and an
+empty one are the same. A header named `Host` or `Authorization`, or starting with `X-Trino-`, is a
+startup error that names the header and never echoes a value.
 
 ### Behaviour
 
@@ -118,7 +134,20 @@ triggering more queries between polls.
 - Bad or missing metadata and a host outside the allowlist are `InvalidArgument`; query failures are
   `Unavailable`.
 - Every HTTP request the scaler makes, including the follow-ups Trino's protocol asks for, is refused
-  unless its host is allowlisted.
+  unless its host is allowlisted. The one exception is the OAuth2 token request: the Go client sends it
+  through the scaler's HTTP client, so the transport lets a POST to exactly the configured token endpoint
+  through, and nothing else on that host.
+- Whenever a password, token, OAuth2, Kerberos, client certificate or extra header is configured, a
+  trigger with an `http://` `serverAddress` is `InvalidArgument` and names HTTPS, and the HTTP
+  transport refuses every request whose scheme is not `https`, because the Go client follows URIs the
+  server supplies.
+- The scaler keeps one `sql.DB` per (server, catalog, schema) for its lifetime, so the client's OAuth2
+  token and Kerberos login are reused. A token from a file that changes replaces the pool; the pool
+  is closed when the server stops.
+- A token file that is empty, larger than 1 MiB or unreadable fails the query with `Unavailable` and names the file.
+- OAuth2: the first request of a query is rejected with 401 and a Bearer challenge, the client posts the
+  client credentials to the token endpoint and repeats the request with the token. Kerberos and the
+  token are handled by the Go client; the scaler only passes the settings.
 - Every query carries the source `keda-trino-scaler`, so it can be recognised in Trino.
 - The gRPC port is plaintext and also serves the standard gRPC health service. `StreamIsActive` is
   not implemented.
@@ -143,6 +172,10 @@ triggering more queries between polls.
   optional NetworkPolicy that admits the gRPC port only from KEDA's namespace. Values: image,
   `trino.existingSecret` (keys `username`, optional `password`), `trino.allowedHosts`,
   `networkPolicy.enabled`, `networkPolicy.kedaNamespace`, `replicaCount`, resources and scheduling.
+  The authentication methods are values too: `trino.serviceAccountToken` (a projected ServiceAccount
+  token as the access token), `trino.oauth2`, `trino.tls` (CA and client certificate Secrets) and
+  `trino.kerberos` (keytab Secret, krb5.conf ConfigMap); the Secret may also hold `accessToken`,
+  `oauth2ClientSecret` and `extraHeaders`. Mounts are read-only.
   Restricted pod security settings by default. With more than one replica the chart adds a
   PodDisruptionBudget (one pod may be unavailable). `topologySpreadConstraints` defaults to spreading
   across nodes (required) and zones (preferred), is rendered with `tpl`, and `[]` disables it.
@@ -151,6 +184,23 @@ triggering more queries between polls.
 
 - Unit tests against a fake `/v1/statement` endpoint: metadata parsing, allowlist, HTTPS with basic
   auth, caching, every error case above.
+- Authentication unit tests check what the scaler sends, not how Trino authenticates:
+  - Bearer token from the variable and from a file (a changed file is picked up after the cache TTL; an
+    empty file is `Unavailable` and no request is sent).
+  - A TLS fake that verifies client certificates accepts the scaler's certificate and rejects a scaler
+    without one; a fake signed by a test CA is rejected with the default roots and accepted with
+    `TRINO_CA_FILE`.
+  - Extra headers arrive on the statement and the follow-up request; forbidden names and malformed lines
+    are startup errors that never echo a value.
+  - OAuth2: a fake coordinator rejects the first request with a Bearer challenge, a fake token endpoint
+    receives the client ID and secret, the retried request carries the issued token, the secret never
+    reaches the coordinator, the token endpoint host is reachable although it is not allowlisted, and a
+    `nextUri` to any other host is refused.
+  - Kerberos: the settings reach the Go client's configuration (no KDC is involved).
+  - Startup validation: every "together" group with one variable missing, every pair of methods, both
+    token forms, an `http://` token endpoint; no error contains a secret.
+  - An `http://` `serverAddress` is rejected for every secret-bearing method and still works without one.
+  - No password, token, client secret or header value reaches the log.
 - Integration test on kind with real KEDA and a real Trino cluster (coordinator and workers):
   1. The `keda` user can run the trigger queries and is denied `java.lang:type=runtime`, a wildcard
      table name and other catalogs.

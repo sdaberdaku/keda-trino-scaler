@@ -2,8 +2,8 @@ apiVersion: v2
 name: keda-trino-scaler
 description: KEDA external scaler that scales workloads on the result of a SQL query against Trino.
 type: application
-version: 1.0.0
-appVersion: 1.0.0
+version: 1.1.0
+appVersion: 1.1.0
 kubeVersion: ">=1.27.0-0"
 home: https://github.com/sdaberdaku/keda-trino-scaler
 sources:

@@ -10,8 +10,37 @@ imagePullSecrets: []
 trino:
   # Required: hostnames the scaler may query (any other serverAddress host is rejected).
   allowedHosts: []
-  # Required: name of a Secret with key `username` and optional key `password`.
+  # Required: name of a Secret with key `username` and optional keys `password`,
+  # `accessToken`, `oauth2ClientSecret` and `extraHeaders` (lines of `Name: value`).
+  # Use at most one of password, accessToken, oauth2, kerberos and
+  # serviceAccountToken; extraHeaders and tls combine with any of them.
   existingSecret: ""
+
+  # Send a projected, rotating ServiceAccount token as the Trino access token.
+  # Works with automountServiceAccountToken: false.
+  serviceAccountToken:
+    enabled: false
+    audience: trino
+    expirationSeconds: 3600
+
+  # OAuth2 client credentials: clientId and tokenEndpoint (https) are set here,
+  # the client secret is the Secret key `oauth2ClientSecret`.
+  oauth2:
+    clientId: ""
+    tokenEndpoint: ""
+    scope: ""
+
+  tls:
+    caSecret: ""          # Secret with key ca.crt: CA to trust for the Trino certificate
+    clientCertSecret: ""  # Secret with keys tls.crt and tls.key: client certificate
+
+  # Kerberos: principal, realm, keytabSecret and configMap are all required once principal is set.
+  kerberos:
+    principal: ""
+    realm: ""
+    serviceName: ""       # default: trino
+    keytabSecret: ""      # Secret with key keytab
+    configMap: ""         # ConfigMap with key krb5.conf
 
 service:
   port: 9090

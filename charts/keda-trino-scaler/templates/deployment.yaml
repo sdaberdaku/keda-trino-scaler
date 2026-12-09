@@ -1,6 +1,28 @@
-{{- $secret := required "trino.existingSecret is required: name of a Secret with key `username` and optional key `password`" .Values.trino.existingSecret -}}
+{{- $secret := required "trino.existingSecret is required: name of a Secret with key `username` and optional keys `password`, `accessToken`, `oauth2ClientSecret` and `extraHeaders`" .Values.trino.existingSecret -}}
 {{- $hosts := .Values.trino.allowedHosts -}}
 {{- if not $hosts }}{{ fail "trino.allowedHosts is required: list the Trino hostnames the scaler may query" }}{{ end -}}
+{{- $sat := .Values.trino.serviceAccountToken -}}
+{{- $oauth2 := .Values.trino.oauth2 -}}
+{{- $tls := .Values.trino.tls -}}
+{{- $krb := .Values.trino.kerberos -}}
+{{- $oauth2Used := or $oauth2.clientId $oauth2.tokenEndpoint $oauth2.scope -}}
+{{- $krbUsed := or $krb.principal $krb.realm $krb.serviceName $krb.keytabSecret $krb.configMap -}}
+{{- if $oauth2Used }}
+{{- range $v := list "clientId" "tokenEndpoint" }}
+{{- if not (index $oauth2 $v) }}{{ fail (printf "trino.oauth2.%s is required when any trino.oauth2 value is set" $v) }}{{ end }}
+{{- end }}
+{{- end }}
+{{- if $krbUsed }}
+{{- range $v := list "principal" "realm" "keytabSecret" "configMap" }}
+{{- if not (index $krb $v) }}{{ fail (printf "trino.kerberos.%s is required when any trino.kerberos value is set" $v) }}{{ end }}
+{{- end }}
+{{- end }}
+{{- $methods := list -}}
+{{- if $sat.enabled }}{{ $methods = append $methods "trino.serviceAccountToken" }}{{ end -}}
+{{- if $oauth2Used }}{{ $methods = append $methods "trino.oauth2" }}{{ end -}}
+{{- if $krbUsed }}{{ $methods = append $methods "trino.kerberos" }}{{ end -}}
+{{- if gt (len $methods) 1 }}{{ fail (printf "use at most one of trino.serviceAccountToken, trino.oauth2 and trino.kerberos; in use: %s" (join ", " $methods)) }}{{ end -}}
+{{- if and $sat.enabled (lt (int $sat.expirationSeconds) 600) }}{{ fail (printf "trino.serviceAccountToken.expirationSeconds is %v: the API server accepts 600 or more" $sat.expirationSeconds) }}{{ end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -47,16 +69,72 @@ spec:
             - name: TRINO_USERNAME
               valueFrom:
                 secretKeyRef:
-                  name: {{ $secret }}
+                  name: {{ $secret | quote }}
                   key: username
             - name: TRINO_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ $secret }}
+                  name: {{ $secret | quote }}
                   key: password
+                  optional: true
+            - name: TRINO_ACCESS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret | quote }}
+                  key: accessToken
+                  optional: true
+            - name: TRINO_OAUTH2_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret | quote }}
+                  key: oauth2ClientSecret
+                  optional: true
+            - name: TRINO_EXTRA_HEADERS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret | quote }}
+                  key: extraHeaders
                   optional: true
             - name: TRINO_ALLOWED_HOSTS
               value: {{ join "," $hosts | quote }}
+            {{- if $sat.enabled }}
+            - name: TRINO_ACCESS_TOKEN_FILE
+              value: /var/run/secrets/trino/token
+            {{- end }}
+            {{- if $oauth2.clientId }}
+            - name: TRINO_OAUTH2_CLIENT_ID
+              value: {{ $oauth2.clientId | quote }}
+            - name: TRINO_OAUTH2_TOKEN_ENDPOINT
+              value: {{ $oauth2.tokenEndpoint | quote }}
+            {{- with $oauth2.scope }}
+            - name: TRINO_OAUTH2_SCOPE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if $tls.caSecret }}
+            - name: TRINO_CA_FILE
+              value: /etc/keda-trino-scaler/ca/ca.crt
+            {{- end }}
+            {{- if $tls.clientCertSecret }}
+            - name: TRINO_CLIENT_CERT_FILE
+              value: /etc/keda-trino-scaler/client/tls.crt
+            - name: TRINO_CLIENT_KEY_FILE
+              value: /etc/keda-trino-scaler/client/tls.key
+            {{- end }}
+            {{- if $krb.principal }}
+            - name: TRINO_KERBEROS_PRINCIPAL
+              value: {{ $krb.principal | quote }}
+            - name: TRINO_KERBEROS_REALM
+              value: {{ $krb.realm | quote }}
+            - name: TRINO_KERBEROS_KEYTAB_FILE
+              value: /etc/keda-trino-scaler/kerberos/keytab
+            - name: TRINO_KERBEROS_CONFIG_FILE
+              value: /etc/keda-trino-scaler/krb5/krb5.conf
+            {{- with $krb.serviceName }}
+            - name: TRINO_KERBEROS_SERVICE_NAME
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
           readinessProbe:
             grpc:
               port: {{ .Values.service.port }}
@@ -69,10 +147,80 @@ spec:
             capabilities:
               drop:
                 - ALL
+          {{- if or $sat.enabled $tls.caSecret $tls.clientCertSecret $krb.principal }}
+          volumeMounts:
+            {{- if $sat.enabled }}
+            - name: trino-token
+              mountPath: /var/run/secrets/trino
+              readOnly: true
+            {{- end }}
+            {{- if $tls.caSecret }}
+            - name: trino-ca
+              mountPath: /etc/keda-trino-scaler/ca
+              readOnly: true
+            {{- end }}
+            {{- if $tls.clientCertSecret }}
+            - name: trino-client-cert
+              mountPath: /etc/keda-trino-scaler/client
+              readOnly: true
+            {{- end }}
+            {{- if $krb.principal }}
+            - name: trino-keytab
+              mountPath: /etc/keda-trino-scaler/kerberos
+              readOnly: true
+            - name: trino-krb5
+              mountPath: /etc/keda-trino-scaler/krb5
+              readOnly: true
+            {{- end }}
+          {{- end }}
           {{- with .Values.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+      {{- if or $sat.enabled $tls.caSecret $tls.clientCertSecret $krb.principal }}
+      volumes:
+        {{- if $sat.enabled }}
+        - name: trino-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: {{ $sat.audience | quote }}
+                  expirationSeconds: {{ $sat.expirationSeconds }}
+                  path: token
+        {{- end }}
+        {{- if $tls.caSecret }}
+        - name: trino-ca
+          secret:
+            secretName: {{ $tls.caSecret | quote }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}
+        {{- if $tls.clientCertSecret }}
+        - name: trino-client-cert
+          secret:
+            secretName: {{ $tls.clientCertSecret | quote }}
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        {{- end }}
+        {{- if $krb.principal }}
+        - name: trino-keytab
+          secret:
+            secretName: {{ $krb.keytabSecret | quote }}
+            items:
+              - key: keytab
+                path: keytab
+        - name: trino-krb5
+          configMap:
+            name: {{ $krb.configMap | quote }}
+            items:
+              - key: krb5.conf
+                path: krb5.conf
+        {{- end }}
+      {{- end }}
       {{- if .Values.topologySpreadConstraints }}
       topologySpreadConstraints:
         {{- tpl (toYaml .Values.topologySpreadConstraints) $ | nindent 8 }}

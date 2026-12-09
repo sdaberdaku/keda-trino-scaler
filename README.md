@@ -8,7 +8,7 @@ Requirements:
 
 - KEDA 2.20 or later.
 - A Trino coordinator that the scaler can reach.
-- A Trino user. The scaler authenticates with username and password over HTTPS, or with the username alone over plain HTTP inside a trusted network.
+- A Trino user. The scaler authenticates with a password, an access token, OAuth2 client credentials, Kerberos or a client certificate over HTTPS. Without any of them it uses the username alone over plain HTTP inside a trusted network.
 
 The integration test pins the Trino, KEDA and Kubernetes versions it runs against in `e2e/run.sh`, and Renovate keeps them current.
 
@@ -16,7 +16,7 @@ The integration test pins the Trino, KEDA and Kubernetes versions it runs agains
 
 The chart is published as an OCI artifact. The scaler holds the Trino credentials itself, because KEDA does not forward `TriggerAuthentication` to external scalers: only the trigger `metadata` reaches the scaler. One scaler deployment serves one set of credentials, so run one deployment per Trino cluster or per credential set.
 
-Create a Secret with the key `username` and, optionally, `password`:
+Create a Secret with the key `username` and, optionally, `password` (see "Authenticating to Trino" for the other methods):
 
 ```sh
 kubectl -n trino create secret generic keda-trino-scaler-trino \
@@ -35,7 +35,7 @@ helm install keda-trino-scaler oci://ghcr.io/sdaberdaku/charts/keda-trino-scaler
 
 The scaler is stateless apart from its 2-second result cache, which is per pod, so it can run with more than one replica for failover. KEDA keeps one connection per trigger, so more replicas do not spread load. With more than one replica the chart also creates a PodDisruptionBudget that allows one pod to be unavailable, and the pods are spread across nodes (required when more than one node is available) and across zones (preferred).
 
-The allowlist exists so that someone who can create a ScaledObject cannot point the scaler at a host of their choice and collect the password. A trigger whose `serverAddress` host is not listed is rejected, and the scaler logs the rejection with the name and namespace of the ScaledObject.
+The allowlist exists so that someone who can create a ScaledObject cannot point the scaler at a host of their choice and collect the credentials. A trigger whose `serverAddress` host is not listed is rejected, and the scaler logs the rejection with the name and namespace of the ScaledObject.
 
 A trigger reaches the scaler at `scalerAddress`. With the release name above, the Service is `keda-trino-scaler` and the address is `keda-trino-scaler.trino.svc.cluster.local:9090`. If the release name does not contain `keda-trino-scaler`, the Service is named `<release>-keda-trino-scaler`.
 
@@ -43,8 +43,13 @@ Chart values:
 
 | Value | Default | Meaning |
 |---|---|---|
-| `trino.existingSecret` | none, required | Name of the Secret with `username` and optional `password` |
+| `trino.existingSecret` | none, required | Name of the Secret with `username` and the optional keys `password`, `accessToken`, `oauth2ClientSecret` and `extraHeaders` |
 | `trino.allowedHosts` | none, required | Hostnames the scaler may query |
+| `trino.serviceAccountToken.enabled`, `.audience`, `.expirationSeconds` | `false`, `trino`, `3600` | Send a projected ServiceAccount token as the access token |
+| `trino.oauth2.clientId`, `.tokenEndpoint`, `.scope` | empty | OAuth2 client credentials. `tokenEndpoint` is required with `clientId` |
+| `trino.tls.caSecret` | empty | Secret with key `ca.crt`: a CA to trust for the Trino certificate |
+| `trino.tls.clientCertSecret` | empty | Secret with keys `tls.crt` and `tls.key`: a client certificate |
+| `trino.kerberos.principal`, `.realm`, `.serviceName`, `.keytabSecret`, `.configMap` | empty | Kerberos. `realm`, `keytabSecret` and `configMap` are required with `principal`. `serviceName` defaults to `trino` |
 | `image.repository`, `image.tag`, `image.pullPolicy` | `ghcr.io/sdaberdaku/keda-trino-scaler`, chart `appVersion`, `IfNotPresent` | Container image |
 | `imagePullSecrets` | `[]` | Pull secrets |
 | `replicaCount` | `1` | Number of scaler pods |
@@ -60,9 +65,130 @@ The container reads these environment variables, which the chart sets from the v
 | Env | Required | Meaning |
 |---|---|---|
 | `TRINO_USERNAME` | yes | Trino user for every query |
-| `TRINO_PASSWORD` | no | Sent only over HTTPS. With a password set, an `http://` `serverAddress` is rejected |
+| `TRINO_PASSWORD` | no | Sent only over HTTPS |
+| `TRINO_ACCESS_TOKEN` | no | Access token, sent as `Authorization: Bearer` |
+| `TRINO_ACCESS_TOKEN_FILE` | no | File with the access token, read again for every query. Not together with `TRINO_ACCESS_TOKEN` |
+| `TRINO_OAUTH2_CLIENT_ID`, `TRINO_OAUTH2_CLIENT_SECRET`, `TRINO_OAUTH2_TOKEN_ENDPOINT` | no | OAuth2 client credentials. All three are required together. The endpoint must be an `https://` URL |
+| `TRINO_OAUTH2_SCOPE` | no | Scope to request from the token endpoint |
+| `TRINO_KERBEROS_KEYTAB_FILE`, `TRINO_KERBEROS_PRINCIPAL`, `TRINO_KERBEROS_REALM`, `TRINO_KERBEROS_CONFIG_FILE` | no | Kerberos. All four are required together |
+| `TRINO_KERBEROS_SERVICE_NAME` | no | Trino's Kerberos service name, default `trino` |
+| `TRINO_CLIENT_CERT_FILE`, `TRINO_CLIENT_KEY_FILE` | no | Client certificate and key (PEM), both or neither. Read again for every TLS handshake |
+| `TRINO_CA_FILE` | no | PEM file with CA certificates, added to the system roots, to verify the Trino certificate |
+| `TRINO_EXTRA_HEADERS` | no | Lines of `Name: value`, added to every request to Trino |
 | `TRINO_ALLOWED_HOSTS` | yes | Comma-separated hostnames. Any other `serverAddress` host is rejected |
 | `LISTEN_ADDRESS` | no | Default `:9090` |
+
+An unset variable and an empty one mean the same. The certificate, CA and header variables combine with any authentication method. Two methods together (a password, an access token, OAuth2 or Kerberos) are a startup error that names the variables.
+
+## Authenticating to Trino
+
+The scaler always sends `TRINO_USERNAME` as the session user. It can authenticate with a password, an access token, OAuth2 client credentials or Kerberos. At most one of these four can be set, and setting more than one stops the scaler at startup with an error that names the variables. A client certificate is a method of its own, which authenticates in the TLS handshake, and it also combines with any of the four. A custom CA and extra headers combine with any of them and with each other.
+
+The authenticated principal and the session user are two things. With Kerberos, a client certificate or OAuth2, Trino derives a principal (for example `keda@EXAMPLE.COM`, the subject of a certificate, or the `sub` claim of a token), and the scaler's session user is still `TRINO_USERNAME`. If the two differ, Trino treats the request as impersonation, which file-based access control denies when it has no impersonation rules. Either map the principal to the session user with the `user-mapping.pattern` or `user-mapping.file` property of that authentication type (for example `http-server.authentication.krb5.user-mapping.pattern`), or allow the impersonation in the access rules.
+
+These rules hold for every method:
+
+- Credentials, client certificates and extra headers travel only over HTTPS. When any of them is configured, a trigger whose `serverAddress` starts with `http://` is rejected. Without any of them, plain HTTP with the username alone works.
+- They go only to hosts in `trino.allowedHosts`. The one addition is the OAuth2 token endpoint: the scaler may post the client credentials to exactly that URL, and to nothing else on that host.
+- The scaler never logs a password, token, client secret, header value or key.
+
+### Username and password
+
+Put `password` in the Secret next to `username`, as shown under "Install". On the Trino side, enable a password authenticator on the coordinator, which needs HTTPS.
+
+### Access token
+
+Put the token in the Secret under the key `accessToken`:
+
+```sh
+kubectl -n trino create secret generic keda-trino-scaler-trino \
+  --from-literal=username=keda \
+  --from-literal=accessToken='<token>'
+```
+
+The scaler sends it as `Authorization: Bearer <token>`. On the Trino side, the coordinator needs JWT authentication (`http-server.authentication.type=JWT`) that trusts the token's issuer, and it must map the token's subject to the Trino user in `TRINO_USERNAME`, for example with `http-server.authentication.jwt.user-mapping.pattern`, which emits its first capture group as the user.
+
+For a token that rotates, use the pod's own ServiceAccount token. The chart projects it into the pod and the scaler reads the file again for every query, so a rotated token needs no restart:
+
+```yaml
+trino:
+  serviceAccountToken:
+    enabled: true
+    audience: trino
+    expirationSeconds: 3600
+```
+
+This works with `automountServiceAccountToken: false`, which the chart keeps. The coordinator then trusts the cluster's service account issuer (its JWKS URL as `http-server.authentication.jwt.key-file`) and requires the audience you set, with `http-server.authentication.jwt.required-audience`. Trino must be able to fetch the cluster's JWKS and trust the certificate of the API server that serves it. The subject of such a token is `system:serviceaccount:<namespace>:<name>`.
+
+Outside the chart, `TRINO_ACCESS_TOKEN_FILE` points at any file with a token. Leading and trailing whitespace is trimmed. An empty or unreadable file fails the query with `Unavailable` and a message that names the file.
+
+### OAuth2 client credentials
+
+This is the client-credentials grant: the scaler has a client ID and secret, there is no user and no browser. The client secret goes in the Secret under `oauth2ClientSecret`. The rest is in the values:
+
+```yaml
+trino:
+  oauth2:
+    clientId: keda
+    tokenEndpoint: https://idp.example.com/oauth2/token
+    scope: trino
+```
+
+Set `scope`. When it is empty, the client requests the scope that the coordinator's challenge names.
+
+The coordinator answers the first request of a query with `401`. The scaler then posts the client credentials to the token endpoint and repeats the request with the token it gets. The token endpoint must be an `https://` URL, and the secret is never sent anywhere else. The token request uses the same connection settings as the queries, so the custom CA and the client certificate apply to the token endpoint too. On the Trino side, the coordinator needs OAuth2 or JWT authentication that accepts the tokens this identity provider issues.
+
+The scaler keeps one connection pool per server, catalog and schema, and the pool keeps the token, so the identity provider sees one token request until the coordinator rejects the token or it expires.
+
+### Kerberos
+
+```yaml
+trino:
+  kerberos:
+    principal: keda@EXAMPLE.COM
+    realm: EXAMPLE.COM
+    serviceName: trino          # optional, default trino
+    keytabSecret: keda-keytab   # Secret with key keytab
+    configMap: krb5             # ConfigMap with key krb5.conf
+```
+
+The chart mounts the keytab and `krb5.conf` read-only and sets the variables. On the Trino side, the coordinator needs Kerberos authentication (`http-server.authentication.type=KERBEROS`) with a service principal that matches `serviceName` and the coordinator's host name. The scaler logs in to the KDC when it opens a connection, and the connection pool is reused across queries.
+
+The project's tests check that the settings reach the Trino client. They do not run against a KDC, so Kerberos is not exercised end to end.
+
+### Client certificate
+
+```yaml
+trino:
+  tls:
+    clientCertSecret: keda-client-cert   # Secret with keys tls.crt and tls.key
+```
+
+The scaler presents the certificate in the TLS handshake and loads the files again for every handshake, so a renewed certificate needs no restart. On the Trino side, the coordinator needs certificate authentication (`http-server.authentication.type=CERTIFICATE`) with a truststore that holds the issuing CA.
+
+The certificate is presented to whatever terminates TLS. It needs a direct HTTPS connection to the coordinator, so it does not work through a load balancer that terminates TLS and opens a new connection to Trino.
+
+### Custom CA
+
+```yaml
+trino:
+  tls:
+    caSecret: trino-ca   # Secret with key ca.crt
+```
+
+The CA certificates in `ca.crt` (one or more, PEM) are added to the system roots and used to verify the Trino certificate. The scaler reads the file at startup and stops if it is unreadable or holds no certificate.
+
+### Extra headers
+
+For a gateway or proxy in front of Trino that wants its own header, put lines of `Name: value` in the Secret under `extraHeaders`, one header per line:
+
+```sh
+kubectl -n trino create secret generic keda-trino-scaler-trino \
+  --from-literal=username=keda \
+  --from-literal=extraHeaders='X-Gateway-Key: <key>'
+```
+
+The scaler adds them to every request it makes to an allowed host. A header named `Host` or `Authorization`, or one starting with `X-Trino-`, is a startup error that names the header. A header value is only as safe as the network in front of Trino: anything that sees the request after TLS ends can read it.
 
 ## A first ScaledObject
 
@@ -92,7 +218,7 @@ spec:
         targetQueryValue: "1"
 ```
 
-Plain HTTP without a password also works inside a trusted network, for example `serverAddress: http://trino.trino.svc.cluster.local:8080` with that host in `trino.allowedHosts` and no `password` key in the Secret. The integration test does this.
+Plain HTTP without any credential also works inside a trusted network, for example `serverAddress: http://trino.trino.svc.cluster.local:8080` with that host in `trino.allowedHosts` and only `username` in the Secret. The integration test does this.
 
 ## Trigger reference
 
@@ -133,7 +259,7 @@ networkPolicy:
 
 The policy only has an effect if the cluster's network plugin enforces NetworkPolicy.
 
-The host allowlist protects the password. Every request the scaler makes, including the follow-up requests that Trino's protocol asks for, goes only to the listed hostnames, and a password is sent only over HTTPS. The allowlist matches hostnames, not ports.
+The host allowlist protects the credentials. Every request the scaler makes, including the follow-up requests that Trino's protocol asks for, goes only to the listed hostnames, and a password, token, OAuth2 client secret, client certificate or extra header is sent only over HTTPS. The one exception is the OAuth2 token endpoint, which the scaler may post the client credentials to even though it is not a Trino host. The allowlist matches hostnames, not ports.
 
 The trigger's author chooses `queryTimeout`. To bound query time and cost on the Trino side, set limits for the scaler's user there, for example `query_max_execution_time` through Trino's session property manager, and keep the scaler's user in its own small resource group.
 
@@ -360,14 +486,13 @@ The first replaces the `keda` `jmx` rule in `catalogs`. The second goes in `tabl
 - Every poll is a real Trino query. It needs at least one worker, it takes a resource-group slot, it appears in the query list and in event listeners, and it carries the source `keda-trino-scaler` so you can filter it.
 - A coordinator that runs no splits cannot answer any query with zero workers. Trino workers cannot be scaled from zero this way. Keep `minReplicaCount: 1`.
 - KEDA polls all triggers of a ScaledObject at the same time, and each poll is itself a running query. For that reason the examples count running and queued queries from a user-facing resource group with `jmxExport: true` that the scaler's user is not part of, and not from the global `QueryManager` MBean, where the polls would count each other.
+- The scaler asks Trino for inline JSON results, which is the Go client's default, so a one-row result arrives in the response and no spooled segments are fetched. Segment downloads would go through the same allowlist, so a coordinator that returned spooled segments on another host would make the query fail.
 - When a query fails, the scaler returns an error and KEDA applies the ScaledObject's `fallback` if one is set.
 - Trino creates a resource group, and exports its MBean, when the first query is assigned to it. After every coordinator start, the `global` group's table does not exist until a user query has run. Until then the running-queries and queued-queries triggers and the folded query fail with a "table does not exist" error, and KEDA sees a failing trigger. Choose `fallback.replicas` with that in mind (it applies after `failureThreshold` failed polls), or run any query as a normal user after the coordinator starts.
 
 ## Not supported
 
-- Authentication other than username and password: no JWT, OAuth2, Kerberos or client certificates.
-- A custom CA for the Trino server certificate.
-- More than one set of credentials per scaler deployment.
+- More than one set of Trino credentials per scaler deployment.
 - Push scaling (`external-push`).
 - TLS on the scaler's gRPC port.
 
