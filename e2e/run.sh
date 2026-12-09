@@ -158,7 +158,8 @@ log "scaler"
 kubectl create namespace trino
 kubectl -n trino create secret generic keda-trino-scaler-trino --from-literal=username=keda
 helm upgrade --install keda-trino-scaler "$ROOT/charts/keda-trino-scaler" --namespace trino \
-  -f "$E2E/scaler-values.yaml" --wait --timeout 3m
+  -f "$E2E/scaler-values.yaml" --set image.repository="${SCALER_IMAGE%:*}" --set image.tag="${SCALER_IMAGE##*:}" \
+  --wait --timeout 3m
 
 log "Trino $TRINO_CHART_VERSION"
 helm upgrade --install trino trino --repo https://trinodb.github.io/charts --version "$TRINO_CHART_VERSION" \

@@ -1,7 +1,5 @@
 # keda-trino-scaler chart values for the integration test (release name: keda-trino-scaler, namespace: trino).
 image:
-  repository: keda-trino-scaler
-  tag: dev
   pullPolicy: Never
 
 trino:
