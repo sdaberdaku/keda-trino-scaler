@@ -10,7 +10,7 @@ Requirements:
 - A Trino coordinator that the scaler can reach.
 - A Trino user. The scaler authenticates with username and password over HTTPS, or with the username alone over plain HTTP inside a trusted network.
 
-Tested with Trino 484 and KEDA 2.20.2 on Kubernetes 1.35.
+The integration test pins the Trino, KEDA and Kubernetes versions it runs against in `e2e/run.sh`, and Renovate keeps them current.
 
 ## Install
 
@@ -378,6 +378,8 @@ make test        # go vet and go test -race
 make chart-lint  # helm lint, required values and rendered content
 make e2e         # builds the image and runs the integration test
 ```
+
+Renovate updates the Go modules, the base images, the GitHub Actions and the versions pinned for the integration test. Minor and patch updates merge on their own once CI passes. Major updates wait for review.
 
 `make test` and `make build` use a local Go toolchain if there is one and a Go container otherwise. `make chart-lint` needs helm and python3 with PyYAML.
 

@@ -1,7 +1,9 @@
 # renovate: datasource=docker depName=golang
 GO_IMAGE ?= golang:1.27
 IMAGE ?= keda-trino-scaler:dev
+# renovate: datasource=go depName=google.golang.org/protobuf
 PROTOC_GEN_GO_VERSION ?= v1.36.12
+# renovate: datasource=go depName=google.golang.org/grpc/cmd/protoc-gen-go-grpc
 PROTOC_GEN_GO_GRPC_VERSION ?= v1.6.2
 CACHE_DIR ?= $(HOME)/.cache/keda-trino-scaler
 

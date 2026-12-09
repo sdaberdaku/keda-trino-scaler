@@ -2,6 +2,7 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
   "gomod": { "postUpdateOptions": ["gomodTidy"] },
+  "kubernetes": { "managerFilePatterns": ["/^e2e/workload\\.yaml$/"] },
   "customManagers": [
     {
       "customType": "regex",
@@ -11,5 +12,14 @@
         "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: registryUrl=(?<registryUrl>\\S+))?\\n[A-Z_]+ *\\??= *(?:\\S*:)?(?<currentValue>v?\\d[\\w.+-]*)"
       ]
     }
+  ],
+  "packageRules": [
+    { "matchManagers": ["dockerfile"], "pinDigests": true },
+    { "matchManagers": ["gomod"], "matchDepNames": ["go"], "matchDepTypes": ["golang"], "enabled": true, "rangeStrategy": "bump" },
+    { "matchUpdateTypes": ["minor", "patch", "pin", "digest"], "automerge": true },
+    { "matchPackageNames": ["kubernetes-sigs/kind", "kindest/node"], "groupName": "kind" },
+    { "matchPackageNames": ["trino", "trinodb/trino"], "groupName": "trino", "separateMajorMinor": false, "automerge": true },
+    { "matchPackageNames": ["golang", "go"], "groupName": "go toolchain" },
+    { "matchPackageNames": ["google.golang.org/protobuf"], "groupName": "protobuf" }
   ]
 }
