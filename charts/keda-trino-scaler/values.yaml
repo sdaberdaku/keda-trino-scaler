@@ -1,0 +1,24 @@
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: ghcr.io/sdaberdaku/keda-trino-scaler
+  tag: ""                # defaults to the chart appVersion
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+trino:
+  # Required: hostnames the scaler may query (any other serverAddress host is rejected).
+  allowedHosts: []
+  # Required: name of a Secret with key `username` and optional key `password`.
+  existingSecret: ""
+
+service:
+  port: 9090
+
+resources: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}
+podLabels: {}

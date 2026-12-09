@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "keda-trino-scaler.fullname" . }}
+  labels:
+    {{- include "keda-trino-scaler.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: grpc
+      port: {{ .Values.service.port }}
+      targetPort: grpc
+  selector:
+    {{- include "keda-trino-scaler.selectorLabels" . | nindent 4 }}

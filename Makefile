@@ -48,6 +48,9 @@ build: | $(CACHE_DIR)/go $(CACHE_DIR)/build
 image:
 	docker build -t $(IMAGE) .
 
-chart-lint e2e:
+chart-lint:
+	scripts/chart-lint.sh
+
+e2e:
 	@echo not implemented yet
 	@exit 1

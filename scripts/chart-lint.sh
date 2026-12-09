@@ -1,0 +1,24 @@
+#!/bin/sh
+# Gate for the Helm chart: lint, required-value failures, and rendered content.
+set -eu
+CHART=charts/keda-trino-scaler
+REQ="--set trino.existingSecret=trino-creds --set trino.allowedHosts={trino.example.com,trino2.example.com}"
+
+fail() { echo "chart-lint FAILED: $*" >&2; exit 1; }
+
+helm lint $CHART $REQ
+
+# Each required value missing must fail the render and be named in the error.
+out=$(helm template t $CHART --set 'trino.allowedHosts={trino.example.com}' 2>&1) \
+	&& fail "render without trino.existingSecret succeeded"
+echo "$out" | grep -q 'trino.existingSecret' || fail "error does not name trino.existingSecret: $out"
+out=$(helm template t $CHART --set trino.existingSecret=trino-creds 2>&1) \
+	&& fail "render without trino.allowedHosts succeeded"
+echo "$out" | grep -q 'trino.allowedHosts' || fail "error does not name trino.allowedHosts: $out"
+
+rendered=$(helm template t $CHART $REQ)
+for want in TRINO_USERNAME TRINO_PASSWORD TRINO_ALLOWED_HOSTS 'optional: true' \
+	'readOnlyRootFilesystem: true' 'trino.example.com,trino2.example.com'; do
+	echo "$rendered" | grep -q -- "$want" || fail "render lacks: $want"
+done
+echo "chart-lint OK"
